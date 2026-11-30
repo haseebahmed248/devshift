@@ -88,6 +88,8 @@ export interface SwitchState {
   direction: Mode | null
   busy: boolean
   hasSnapshot: boolean
+  /** Apps that Gaming Mode paused and that haven't been resumed yet. */
+  pausedApps: number
   transactionId: string | null
   progress: OperationItem[]
   updatedAt: string | null

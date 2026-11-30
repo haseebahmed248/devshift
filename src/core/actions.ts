@@ -3,11 +3,11 @@ import { win32 } from 'node:path'
 import { powerModeName } from '../shared/contracts.js'
 import type { Mode, Settings } from '../shared/contracts.js'
 import {
-  buildServers, devServerLabel, devServers, editorApps, isBuildServer, localDbProcesses, privateMemoryOf, processTree, sameArgs,
-  sameFile, stopOrder,
+  buildServers, devServerLabel, devServers, editorApps, isBuildServer, knownApps, lineage, localDbProcesses, privateMemoryOf,
+  processTree, sameArgs, sameFile, stopOrder,
 } from './discovery.js'
-import { identityOf, sameIdentity, serviceKey, UserError } from './model.js'
-import type { AppLaunch, Captured, ChangeResult, Device, DevServerLaunch, Host, RawProcess } from './model.js'
+import { identityOf, sameIdentity, serviceKey, timestamp, UserError } from './model.js'
+import type { AppLaunch, Captured, ChangeResult, Device, DevServerLaunch, Host, Identity, RawProcess, Throttled } from './model.js'
 
 export type Decision =
   | { type: 'present'; message: string }
@@ -24,6 +24,8 @@ export interface PlannedStep {
   memoryBytes: number | null
   /** Plaintext. The engine seals it before anything is journaled. */
   secret?: string
+  /** False for actions that interrupt an app, so they start unticked. */
+  suggested?: boolean
 }
 
 export interface Plan { steps: PlannedStep[]; blocked: string[]; notices: string[] }
@@ -51,6 +53,26 @@ const act = (run: () => Promise<ChangeResult>, success: string): Decision => ({ 
 const alive = (identity: Pick<RawProcess, 'pid' | 'started' | 'path'>, device: Device) =>
   device.scan.processes.some(process => sameIdentity(identity, process))
 const shortHash = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 16)
+const priority = { idle: 0x40, normal: 0x20 }
+
+/** DevShift, everything it started, the processes that started it, and Windows services are never throttled or paused. */
+function untouchable(device: Device) {
+  const { processes, services } = device.scan
+  const pids = new Set(services.flatMap(service => service.pid ? [service.pid] : []))
+  const self = processes.find(process => process.pid === device.selfPid)
+  if (self) for (const process of [...processTree(self, processes), ...lineage(self, processes)]) pids.add(process.pid)
+  return pids
+}
+
+/** The app's processes as they are now, limited to ones DevShift can identify and is allowed to change. */
+function membersOf(identity: Identity, device: Device): Identity[] {
+  const root = device.scan.processes.find(process => sameIdentity(identity, process))
+  if (!root) return []
+  const excluded = untouchable(device)
+  return processTree(root, device.scan.processes)
+    .flatMap(member => member.owned === true && !excluded.has(member.pid) ? identityOf(member) ?? [] : [])
+}
+
 const runningFrom = (path: string, device: Device) => device.scan.processes.some(process => process.path && sameFile(process.path, path))
 
 const isStrings = (value: unknown): value is string[] =>
@@ -280,11 +302,9 @@ const devserver: Handler<'devserver'> = {
       const identity = identityOf(root)
       if (!identity || !root.args) continue
       if (device.selfPid !== undefined && server.members.some(member => member.pid === device.selfPid)) continue
+      // Without its folder DevShift can't restart it, so it is offered for pausing instead.
+      if (!root.cwd) continue
       const label = devServerLabel(root)
-      if (!root.cwd) {
-        plan.blocked.push(label + ' stays running. DevShift could not read its folder, so it could not restart it.')
-        continue
-      }
       // Build servers outlive the command that started them, so the build-server step stops them instead.
       const members = server.members.filter(member => !isBuildServer(member))
       for (const member of members) claimed.add(member.pid)
@@ -311,6 +331,86 @@ const devserver: Handler<'devserver'> = {
   },
   // A restarted command can take a few seconds to appear, so restoration is judged by the launch itself.
   verify: (capture, device, direction) => direction === 'development' || !alive(capture.identity, device),
+}
+
+const pause: Handler<'pause'> = {
+  plan({ device, plan, claimed }) {
+    for (const { root, members } of devServers(device.scan.processes, new Set([...claimed, ...untouchable(device)]))) {
+      const identity = identityOf(root)
+      const label = devServerLabel(root)
+      if (!identity || root.owned !== true) {
+        if (identity && root.args && !root.cwd) plan.blocked.push(label + ' stays running. DevShift can’t restart it or pause it.')
+        continue
+      }
+      const paused = members.filter(member => member.owned === true && identityOf(member) && !isBuildServer(member))
+      for (const member of paused) claimed.add(member.pid)
+      plan.steps.push({
+        id: 'pause:' + root.pid,
+        key: 'pause:' + shortHash([identity.path.toLowerCase(), ...(root.args?.slice(1) ?? [])].join('\0')),
+        label, captured: { kind: 'pause', label, identity },
+        forward: 'Pause it and give its memory back. It can’t answer requests until it resumes.',
+        backward: 'Resume it where it left off.', memoryBytes: privateMemoryOf(paused), suggested: false,
+      })
+    }
+  },
+  decide(capture, device, direction, host) {
+    if (direction === 'gaming') {
+      if (!alive(capture.identity, device)) return present('It had already exited.')
+      const members = membersOf(capture.identity, device)
+      return act(async () => {
+        const result = await host.pauseApp(members)
+        capture.paused = result.paused
+        return result
+      }, 'Paused it.')
+    }
+    // Resuming a process that isn't paused changes nothing, so after an interruption the whole app is resumed.
+    const paused = (capture.paused ?? membersOf(capture.identity, device)).filter(entry => alive(entry, device))
+    if (!paused.length) return present(capture.paused?.length === 0 ? 'Nothing was paused.' : 'It had already exited.')
+    return act(() => host.resumeApp(paused), 'Resumed it.')
+  },
+  verify: () => true,
+}
+
+const throttle: Handler<'throttle'> = {
+  plan({ device, plan, claimed }) {
+    for (const { root, members, label } of knownApps(device.scan.processes, new Set([...claimed, ...untouchable(device)]))) {
+      const identity = identityOf(root)
+      if (!identity) continue
+      for (const member of members) claimed.add(member.pid)
+      plan.steps.push({
+        id: 'throttle:' + root.pid, key: 'throttle:' + win32.basename(identity.path).toLowerCase(), label,
+        captured: { kind: 'throttle', label, identity },
+        forward: 'Run it in efficiency mode at low priority. It keeps running, more slowly.',
+        backward: 'Put its priority and efficiency mode back.', memoryBytes: null,
+      })
+    }
+  },
+  decide(capture, device, direction, host) {
+    // Without a record DevShift can't tell its own throttling from the app's earlier state, so it uses the Windows defaults.
+    const defaults = { priority: priority.normal, controlMask: 0, stateMask: 0 }
+    if (direction === 'gaming') {
+      if (!alive(capture.identity, device)) return present('It had already exited.')
+      const members = membersOf(capture.identity, device)
+      const interrupted = !!capture.at && !capture.throttled
+      capture.at = timestamp()
+      return act(async () => {
+        const result = await host.throttleApp(members)
+        capture.throttled = interrupted
+          ? result.throttled.map(entry => entry.priority === priority.idle && entry.stateMask ? { ...entry, ...defaults } : entry)
+          : result.throttled
+        return result
+      }, 'It runs in efficiency mode now.')
+    }
+    const recorded = capture.throttled
+    const throttled: Throttled[] = (recorded ?? membersOf(capture.identity, device).map(member => ({ ...member, ...defaults })))
+      .filter(entry => alive(entry, device))
+    const since = Date.parse(capture.at ?? '')
+    const born = recorded ? membersOf(capture.identity, device).filter(member => Date.parse(member.started) > since
+      && !recorded.some(entry => entry.pid === member.pid && entry.started === member.started)) : []
+    if (!throttled.length && !born.length) return present(recorded?.length === 0 ? 'Nothing was throttled.' : 'It had already exited.')
+    return act(() => host.unthrottleApp(throttled, born), 'Its priority and efficiency mode are back.')
+  },
+  verify: () => true,
 }
 
 const buildservers: Handler<'buildservers'> = {
@@ -354,14 +454,17 @@ const localdb: Handler<'localdb'> = {
 }
 
 const handlers: { [K in Captured['kind']]: Handler<K> } = {
-  power, powermode: powerMode, service, node, app, devserver, buildservers, localdb,
+  power, powermode: powerMode, service, node, app, devserver, throttle, pause, buildservers, localdb,
 }
 
 /**
  * Gaming order: dev servers stop before the editors whose terminals host them, editors close before
- * build servers and LocalDB lose their clients, then services, then power. Restoration runs in reverse.
+ * build servers and LocalDB lose their clients. Whatever is left is paused or throttled, then services and power
+ * change. Restoration runs in reverse.
  */
-const gamingOrder: Captured['kind'][] = ['devserver', 'node', 'app', 'buildservers', 'localdb', 'service', 'power', 'powermode']
+const gamingOrder: Captured['kind'][] = [
+  'devserver', 'node', 'app', 'buildservers', 'localdb', 'pause', 'throttle', 'service', 'power', 'powermode',
+]
 
 export function planGaming(device: Device, settings: Settings, approvals: Record<string, string>): Plan {
   const plan: Plan = { steps: [], blocked: [], notices: [] }
@@ -377,6 +480,8 @@ export function planGaming(device: Device, settings: Settings, approvals: Record
     plan.notices.push('Editors close as if you closed their windows. VS Code keeps unsaved files. If another editor asks you to save, DevShift leaves it open.')
   if (kinds.has('devserver'))
     plan.notices.push('Dev servers restart in a new terminal window with your default environment variables.')
+  if (kinds.has('pause'))
+    plan.notices.push('Paused apps can’t respond until they resume. If DevShift closes unexpectedly, it resumes them the next time it starts.')
   if (kinds.has('node')) plan.notices.push('Restored projects start as fresh processes. In-memory state is unavailable.')
   if (kinds.has('service'))
     plan.notices.push('Confirm that other applications and clients can tolerate the selected service interruption.')

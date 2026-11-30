@@ -70,6 +70,9 @@ function refreshTray(state: SwitchState) {
     { type: 'separator' },
     { label: 'Switch to Gaming Mode', enabled: !state.busy && !state.hasSnapshot, click: () => review('gaming') },
     { label: 'Switch to Development Mode', enabled: !state.busy && state.hasSnapshot, click: () => review('development') },
+    { label: 'Resume paused apps', enabled: !state.busy && state.pausedApps > 0, click: () => {
+      void engine?.resumePaused().catch(showWindow)
+    } },
     { type: 'separator' },
     { label: 'Exit DevShift', enabled: !state.busy, click: () => app.quit() },
   ]))
@@ -272,6 +275,7 @@ async function start() {
   tray = new Tray(trayIcon(false))
   tray.on('click', showWindow)
   refreshTray(controller.state())
+  void controller.resumeInterrupted().catch(() => undefined)
   await window.loadFile(entry)
 }
 

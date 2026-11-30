@@ -6,7 +6,8 @@ import { pid as selfPid } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type {
-  AppLaunch, ChangeResult, Device, DevServerLaunch, Host, Identity, NodeWorkload, PowerModes, RawProcess, WindowsScan,
+  AppLaunch, ChangeResult, Device, DevServerLaunch, Host, Identity, NodeWorkload, PauseResult, PowerModes, RawProcess, Throttled,
+  ThrottleResult, WindowsScan,
 } from '../core/model.js'
 import { sameIdentity, UserError } from '../core/model.js'
 import { workloadRows } from '../core/discovery.js'
@@ -22,8 +23,16 @@ const noChange = new Set([
   'invalid-request', 'unsupported-service', 'service-missing', 'service-changed', 'service-access',
   'state-changed', 'service-dependent', 'service-prerequisite', 'service-control', 'plan-missing', 'power-apply',
   'process-changed', 'process-access', 'no-console', 'signal-failed', 'folder-missing', 'launch-failed',
-  'power-mode-unavailable', 'power-mode-apply',
+  'power-mode-unavailable', 'power-mode-apply', 'process-protected',
 ])
+
+/** Codes for a process that exited or isn't DevShift's to change. Throttling and pausing leave such processes out. */
+const leftOut = new Set(['process-protected', 'process-access', 'process-changed'])
+
+/** Keeps the helper's error code, so a caller can tell a process it may not touch from a failure. */
+export class HelperError extends UserError {
+  constructor(message: string, readonly code: string) { super(message, noChange.has(code)) }
+}
 
 /** Drops variables that would change how a launched Electron, VS Code, or Node program behaves. */
 export function launchEnvironment() {
@@ -39,7 +48,7 @@ export class Windows {
       execFile(this.helper, args, { windowsHide: true, timeout: 32_000, maxBuffer: 8_000_000, env: launchEnvironment() }, (error, stdout) => {
         let reply: Reply<T> | null = null
         try { reply = JSON.parse(stdout.trim()) as Reply<T> } catch {}
-        if (reply && 'ok' in reply && reply.ok === false) return reject(new UserError(reply.message, noChange.has(reply.code)))
+        if (reply && 'ok' in reply && reply.ok === false) return reject(new HelperError(reply.message, reply.code))
         if (error || reply?.ok !== true) return reject(new UserError('Windows did not return a verified response. Check the workload state before retrying.'))
         resolve(reply.value)
       })
@@ -63,6 +72,16 @@ export class Windows {
   launchConsole(launch: DevServerLaunch) {
     return this.call<{ changed: boolean; pid: number }>(['launch-console', Buffer.from(JSON.stringify(launch), 'utf8').toString('base64')])
   }
+  async throttle(identity: Identity): Promise<Throttled> {
+    const { priority, controlMask, stateMask } = await this.call<Omit<Throttled, keyof Identity>>(['throttle', String(identity.pid), identity.started])
+    return { ...identity, priority, controlMask, stateMask }
+  }
+  unthrottle(entry: Throttled) {
+    return this.call<ChangeResult>(['unthrottle', String(entry.pid), entry.started, String(entry.priority), String(entry.controlMask), String(entry.stateMask)])
+  }
+  lift(identity: Identity) { return this.call<ChangeResult>(['lift', String(identity.pid), identity.started]) }
+  pause(identity: Identity) { return this.call<ChangeResult>(['pause', String(identity.pid), identity.started]) }
+  resume(identity: Identity) { return this.call<ChangeResult>(['resume', String(identity.pid), identity.started]) }
 }
 
 /** SqlLocalDB.exe sits in Tools\Binn next to the LocalDB\Binn folder of the same SQL Server version. */
@@ -192,6 +211,62 @@ export class WindowsHost implements Host {
       try { await this.windows.terminate(identity) } catch { busy++ }
     }
     return busy ? { changed: true, skipped: true, message: 'Some build servers were busy, so DevShift left them running.' } : { changed: true }
+  }
+
+  /**
+   * Changes every process of an app, leaving out ones that exited or aren't DevShift's. Any other failure undoes the
+   * rest, so an app is never left half changed.
+   */
+  private async each<T>(processes: Identity[], change: (identity: Identity) => Promise<T>, undo: (done: T) => Promise<unknown>) {
+    const done: T[] = []
+    let refused = false
+    for (const identity of processes) {
+      try { done.push(await change(identity)) }
+      catch (error) {
+        if (error instanceof HelperError && leftOut.has(error.code)) { refused ||= error.code === 'process-protected'; continue }
+        const undone = await Promise.all(done.map(entry => undo(entry).then(() => true, () => false)))
+        throw new UserError('Windows did not confirm the change. Check the app before retrying.', undone.every(Boolean))
+      }
+    }
+    return { done, refused }
+  }
+
+  /** Restores as much as it can. A process that exited has nothing left to restore. */
+  private async restoreAll(changes: (() => Promise<unknown>)[], failure: string) {
+    let failed = false
+    for (const change of changes) {
+      try { await change() }
+      catch (error) { if (!(error instanceof HelperError && leftOut.has(error.code))) failed = true }
+    }
+    if (failed) throw new UserError(failure)
+    return { changed: true }
+  }
+
+  private static untouched(refused: boolean, action: string) {
+    return { changed: false, skipped: true, message: refused
+      ? 'It runs as administrator or as another user, so DevShift left it alone.'
+      : 'Windows didn’t let DevShift ' + action + ' it, so it keeps running.' }
+  }
+
+  async throttleApp(processes: Identity[]): Promise<ThrottleResult> {
+    const { done, refused } = await this.each(processes, identity => this.windows.throttle(identity), entry => this.windows.unthrottle(entry))
+    return done.length ? { changed: true, throttled: done } : { ...WindowsHost.untouched(refused, 'throttle'), throttled: [] }
+  }
+
+  unthrottleApp(throttled: Throttled[], born: Identity[]): Promise<ChangeResult> {
+    return this.restoreAll([...throttled.map(entry => () => this.windows.unthrottle(entry)), ...born.map(identity => () => this.windows.lift(identity))],
+      'Windows did not confirm that all of its processes got their priority back. Try again.')
+  }
+
+  async pauseApp(processes: Identity[]): Promise<PauseResult> {
+    const { done, refused } = await this.each(processes, async identity => { await this.windows.pause(identity); return identity },
+      identity => this.windows.resume(identity))
+    return done.length ? { changed: true, paused: done } : { ...WindowsHost.untouched(refused, 'pause'), paused: [] }
+  }
+
+  resumeApp(processes: Identity[]): Promise<ChangeResult> {
+    return this.restoreAll(processes.map(identity => () => this.windows.resume(identity)),
+      'Windows did not confirm that all of its processes resumed. Try again.')
   }
 
   async stopLocalDb(processes: Identity[]): Promise<ChangeResult> {

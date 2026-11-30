@@ -14,6 +14,8 @@ export interface RawProcess {
   cpuTicks: number | null
   args: string[] | null
   cwd?: string | null
+  /** Runs as this user, in this session and without elevation. Read only for development tools. */
+  owned?: boolean | null
 }
 
 export interface ServiceLink { name: string; state: string }
@@ -87,12 +89,18 @@ export interface AppLaunch { executable: string; args: string[] }
 
 export interface DevServerLaunch { executable: string; args: string[]; cwd: string; title: string }
 
+/** A throttled process with the state to put back. */
+export type Throttled = Identity & { priority: number; controlMask: number; stateMask: number }
+
 export interface ChangeResult {
   changed: boolean
   /** The action ran but Windows didn't reach the requested state, for example an editor waiting on a save prompt. */
   skipped?: boolean
   message?: string
 }
+
+export interface ThrottleResult extends ChangeResult { throttled: Throttled[] }
+export interface PauseResult extends ChangeResult { paused: Identity[] }
 
 export interface Host {
   read: (includeInstalled?: boolean) => Promise<Device>
@@ -107,6 +115,11 @@ export interface Host {
   startDevServer: (launch: DevServerLaunch) => Promise<ChangeResult>
   stopBuildServers: (processes: Identity[]) => Promise<ChangeResult>
   stopLocalDb: (processes: Identity[]) => Promise<ChangeResult>
+  throttleApp: (processes: Identity[]) => Promise<ThrottleResult>
+  /** `born` are processes the app started while throttled, which inherited its idle priority. */
+  unthrottleApp: (processes: Throttled[], born: Identity[]) => Promise<ChangeResult>
+  pauseApp: (processes: Identity[]) => Promise<PauseResult>
+  resumeApp: (processes: Identity[]) => Promise<ChangeResult>
   seal: (value: string) => Promise<string>
   unseal: (value: string) => Promise<string>
 }
@@ -118,10 +131,15 @@ export type Captured =
   | { kind: 'node'; configuration: NodeWorkload; sessionId: string; identity: Pick<RawProcess, 'pid' | 'started' | 'path'> }
   | { kind: 'app'; label: string; identity: Identity; sealed?: string }
   | { kind: 'devserver'; label: string; identity: Identity; sealed?: string }
+  // What was changed is recorded after the action. Without it, an interruption came first, and restoring covers the whole app.
+  | { kind: 'throttle'; label: string; identity: Identity; at?: string; throttled?: Throttled[] }
+  | { kind: 'pause'; label: string; identity: Identity; paused?: Identity[] }
   | { kind: 'buildservers' }
   | { kind: 'localdb' }
 
-export const capturedKinds: readonly Captured['kind'][] = ['power', 'powermode', 'service', 'node', 'app', 'devserver', 'buildservers', 'localdb']
+export const capturedKinds: readonly Captured['kind'][] = [
+  'power', 'powermode', 'service', 'node', 'app', 'devserver', 'throttle', 'pause', 'buildservers', 'localdb',
+]
 
 export interface Outcome {
   status: OperationItem['status']

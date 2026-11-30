@@ -19,6 +19,19 @@ The original desktop suite launched a loopback Node server at PID 14196, verifie
 
 The native helper rejected a stop request for Print Spooler before reaching the Service Control Manager write path. The administrator integration test created two temporary demand-start services running as LocalService. With only the prerequisite approved, the preview blocked its stop. With both approved, DevShift stopped the dependent first and restored the prerequisite first. The harness verified both services were removed.
 
+## Throttle and Pause
+
+Measured on the same host on 2026-11-30 with a standard-user token.
+
+| Run | Result |
+| --- | --- |
+| `npm.cmd test` | 19 passed, including planning, restore order, remembered choices, resuming from the tray, and resuming after an interrupted switch. |
+| `npm.cmd run test:windows` | 6 passed. The CPU comparison failed once while the build was still loading the CPU, with a mean difference of 4.3 points against a 2.5 limit, then passed on both reruns at 0.9 and 0.5. |
+
+Throttling a Node process set it to Idle priority and returned Normal priority with default throttling as the state to restore. A child it started while throttled inherited Idle priority but not efficiency mode, so restoring also raises such children back to Normal. Pausing suspended the parent and its child, and the parent stopped answering on stdin until it was resumed. One of the parent's threads was blocked in Windows on its stdin pipe and showed as waiting rather than suspended, because a thread suspends only on its way back to the app. A pause request for services.exe was refused without changing anything. The helper marked 37 of 38 development processes as owned by this user. The exception was a SQL Server service in session 0.
+
+Through the real engine and Windows host, a stand-in Redis server (a renamed node.exe) was offered ticked, throttled to Idle, and returned to Normal by restoring. When the test process itself started the stand-in, DevShift didn't offer it, because it never touches its own child processes.
+
 ## Remaining verification
 
 A real project's shutdown handler and any production database service require a planned session with the selected workload and its actual Windows permissions. Interactive tray actions can be checked in the installed Windows shell.
