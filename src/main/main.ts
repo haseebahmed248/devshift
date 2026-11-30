@@ -2,7 +2,6 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, sa
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { Engine } from '../core/engine.js'
 import { errorMessage, UserError } from '../core/model.js'
 import { Store } from '../core/store.js'
@@ -11,6 +10,7 @@ import type { ReviewTarget, Settings, SwitchState } from '../shared/contracts.js
 import { createConfiguration, NodeRuntime } from './node-runtime.js'
 import type { Secrets } from './node-runtime.js'
 import { PerformanceMonitor } from './performance.js'
+import { pointsToFile } from './trusted-page.js'
 import { Windows, WindowsHost } from './windows.js'
 
 app.setName('DevShift')
@@ -23,7 +23,6 @@ if (profile && isAbsolute(profile)) app.setPath('userData', profile)
 const root = app.getAppPath()
 const unpacked = app.isPackaged ? join(process.resourcesPath, 'app.asar.unpacked') : root
 const entry = join(root, 'dist', 'renderer', 'index.html')
-const trustedPage = pathToFileURL(entry).href
 let window: BrowserWindow | null = null
 let tray: Tray | null = null
 let store: Store | null = null
@@ -90,7 +89,7 @@ function registerIpc(controller: Engine, resetScanTimer: () => void) {
   const on = (channel: string, handler: (...args: unknown[]) => unknown) => {
     ipcMain.handle(channel, async (event, ...args: unknown[]) => {
       if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-        || event.senderFrame?.url !== trustedPage) throw invalid()
+        || !pointsToFile(event.senderFrame?.url, entry)) throw invalid()
       try { return await handler(...args) }
       catch (error) { throw new Error(errorMessage(error, 'DevShift could not complete this operation.')) }
     })
@@ -199,7 +198,7 @@ async function start() {
     },
   })
   const desktop = window
-  const canPublish = () => !desktop.isDestroyed() && !desktop.webContents.isDestroyed() && desktop.webContents.getURL() === trustedPage
+  const canPublish = () => !desktop.isDestroyed() && !desktop.webContents.isDestroyed() && pointsToFile(desktop.webContents.getURL(), entry)
   const monitor = new PerformanceMonitor(helper, samples => {
     if (canPublish()) desktop.webContents.send(channels.performance, samples)
   })
