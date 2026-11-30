@@ -35,6 +35,7 @@ Every switch is previewed before anything changes and journaled to disk, so an i
 - **A preview you control.** The preview shows what each action frees in memory. Untick anything you want to keep running, and DevShift remembers your choice next time.
 - **Database services.** Stops approved SQL Server, PostgreSQL, MySQL, MariaDB, MongoDB, Redis, and Memurai services in dependency order, and starts them again when you return. This needs start and stop permission on each service, which usually means running DevShift as administrator.
 - **Crash-safe recovery.** If a switch is interrupted, DevShift offers to resume it, restore your setup, or keep the current state on its next start.
+- **Start at login.** In **Settings**, enable **Start DevShift when Windows starts** to open in the tray at sign-in. DevShift shows its window if an interrupted switch needs recovery. You can also disable startup in Windows Settings or Task Manager.
 - **Live dashboard, activity history, a tray menu, and a portable build.**
 
 ### Not yet
@@ -42,7 +43,6 @@ Every switch is previewed before anything changes and journaled to disk, so an i
 - Docker Desktop and WSL
 - Android emulators
 - Controlling Windows services without running as administrator
-- Starting DevShift when Windows starts
 
 See the [roadmap](#roadmap).
 

@@ -13,8 +13,9 @@ import { PerformanceMonitor } from './performance.js'
 import { pointsToFile } from './trusted-page.js'
 import { Windows, WindowsHost } from './windows.js'
 
+const appUserModelId = 'org.devshift.desktop'
 app.setName('DevShift')
-app.setAppUserModelId('org.devshift.desktop')
+app.setAppUserModelId(appUserModelId)
 app.enableSandbox()
 
 const profile = app.commandLine.getSwitchValue('user-data-dir')
@@ -84,7 +85,30 @@ function payload(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-function registerIpc(controller: Engine, resetScanTimer: () => void) {
+function loginItemOptions(): Electron.LoginItemSettingsOptions {
+  // Electron quotes Windows login arguments, including the source app folder.
+  return app.isPackaged ? { args: ['--hidden'] } : { path: process.execPath, args: [app.getAppPath(), '--hidden'] }
+}
+
+function applyLoginItem(enabled: boolean) {
+  const item = loginItemOptions()
+  app.setLoginItemSettings({ ...item, openAtLogin: enabled })
+  if (app.getLoginItemSettings(item).openAtLogin !== enabled)
+    throw new UserError('Windows could not update the startup setting.')
+}
+
+function syncLoginItem(local: Store) {
+  const settings = local.settings
+  if (!settings.startAtLogin) return
+  try {
+    const login = app.getLoginItemSettings(loginItemOptions())
+    const entry = login.launchItems.find(item => item.scope === 'user' && item.name === appUserModelId)
+    if (entry?.enabled === false) local.settings = { ...settings, startAtLogin: false }
+    else if (!login.openAtLogin) applyLoginItem(true)
+  } catch {} // Keep DevShift available if Windows startup settings are unavailable.
+}
+
+function registerIpc(controller: Engine, local: Store, resetScanTimer: () => void) {
   const choices = new Map<string, { path: string; kind: 'executable' | 'entry'; expires: number }>()
   const on = (channel: string, handler: (...args: unknown[]) => unknown) => {
     ipcMain.handle(channel, async (event, ...args: unknown[]) => {
@@ -109,12 +133,21 @@ function registerIpc(controller: Engine, resetScanTimer: () => void) {
     if (!validId(id) || !id.startsWith('service:') || typeof approved !== 'boolean') throw invalid()
     return controller.approve(id, approved)
   })
-  on(channels.preferences, input => {
-    const { gamingPlan, gamingPowerMode, scanInterval, minimizeToTray } = payload(input)
+  on(channels.preferences, async input => {
+    const { gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin } = payload(input)
     if ((gamingPlan !== null && !uuid(gamingPlan)) || (gamingPowerMode !== null && !powerModeChoice(gamingPowerMode))
       || typeof scanInterval !== 'number' || ![5_000, 10_000, 30_000, 60_000].includes(scanInterval)
-      || typeof minimizeToTray !== 'boolean') throw invalid()
-    return controller.preferences({ gamingPlan, gamingPowerMode, scanInterval, minimizeToTray } satisfies Settings).then(resetScanTimer)
+      || typeof minimizeToTray !== 'boolean'
+      || typeof startAtLogin !== 'boolean') throw invalid()
+    const previous = local.settings.startAtLogin
+    await controller.preferences({ gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin } satisfies Settings)
+    resetScanTimer()
+    if (startAtLogin === previous) return
+    try { applyLoginItem(startAtLogin) }
+    catch (error) {
+      local.settings = { ...local.settings, startAtLogin: previous }
+      throw error
+    }
   })
   on(channels.pickFile, async kind => {
     if (!window || (kind !== 'executable' && kind !== 'entry')) throw invalid()
@@ -221,11 +254,13 @@ async function start() {
   desktop.on('hide', pause)
   desktop.on('minimize', pause)
   desktop.once('closed', pause)
-  registerIpc(controller, resetScanTimer)
+  registerIpc(controller, local, resetScanTimer)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())
   window.webContents.on('will-attach-webview', event => event.preventDefault())
-  window.once('ready-to-show', showWindow)
+  const startHidden = process.argv.includes('--hidden')
+  if (!startHidden || controller.state().phase === 'RECOVERY_REQUIRED') window.once('ready-to-show', showWindow)
+  syncLoginItem(local)
   window.on('close', event => {
     if (!quitting && (local.settings.minimizeToTray || controller.state().busy)) {
       event.preventDefault()

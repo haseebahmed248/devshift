@@ -471,6 +471,52 @@ test('System performance matches Windows and updates each second behind another 
     await exitWindow(instance)
   })
 
+test('hidden startup shows the recovery window for an interrupted switch',
+  { skip: process.platform !== 'win32', timeout: 65_000 }, async context => {
+    const profile = await mkdtemp(join(tmpdir(), 'devshift-hidden-start-'))
+    const instances = []
+    context.after(async () => {
+      for (const instance of instances) {
+        instance.ui.close()
+        instance.browser.close()
+        if (!exited(instance.child)) instance.child.kill()
+      }
+      await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 })
+    })
+
+    async function openHidden() {
+      const instance = await launch(profile, testBinary, ['--hidden'])
+      instances.push(instance)
+      return instance
+    }
+
+    async function hasWindow(instance) {
+      const { processInfo } = await instance.browser.send('SystemInfo.getProcessInfo')
+      const pid = processInfo.find(entry => entry.type === 'browser')?.id ?? instance.child.pid
+      const { stdout } = await powershell(`(Get-Process -Id ${pid}).MainWindowHandle -ne 0`)
+      return stdout.trim() === 'True'
+    }
+
+    const normal = await openHidden()
+    await rendered(normal.ui, 'Development Mode')
+    assert.equal(await hasWindow(normal), false)
+    await exitWindow(normal)
+
+    const store = new Store(join(profile, 'devshift.sqlite'))
+    const time = new Date().toISOString()
+    try {
+      store.save({
+        schema: 1, id: 'interrupted-switch', originalMode: 'development', originalPower: '', direction: 'gaming',
+        phase: 'SWITCHING_TO_GAMING', createdAt: time, updatedAt: time, steps: [], history: [], blocked: [], notices: [], summary: '',
+      }, true)
+    } finally { store.close() }
+
+    const recovery = await openHidden()
+    await rendered(recovery.ui, 'Interrupted switch')
+    await until(() => hasWindow(recovery), Boolean, 'Visible recovery window after hidden startup')
+    await exitWindow(recovery)
+  })
+
 test('Windows desktop switches a real cooperative server, leaves an unrelated process alone, and recovers from interruption',
   { skip: process.platform !== 'win32', timeout: 180_000 }, async context => {
     const base = await mkdtemp(join(tmpdir(), 'devshift-windows-'))
