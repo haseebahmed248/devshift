@@ -31,11 +31,17 @@ export class Store {
   get settings(): Settings { return { ...defaultSettings, ...this.read<Partial<Settings>>('settings', {}) } }
   set settings(value: Settings) { this.write('settings', value) }
 
-  get skips() {
-    const value = this.read<unknown>('gaming-skips', [])
-    return Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : []
+  private strings(key: string) {
+    const value = this.read<unknown>(key, [])
+    return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
   }
+
+  get skips() { return this.strings('gaming-skips') }
   set skips(value: string[]) { this.write('gaming-skips', value) }
+
+  /** Actions that start unticked but were ticked last time. */
+  get picks() { return this.strings('gaming-picks') }
+  set picks(value: string[]) { this.write('gaming-picks', value) }
 
   get approvals() { return this.read<Record<string, string>>('approved-services', {}) }
 

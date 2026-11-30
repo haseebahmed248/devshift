@@ -20,6 +20,10 @@ internal static partial class Control
     private const int ProcessPowerThrottling = 4;
     private const uint ThrottleExecutionSpeed = 0x1;
     private const uint IdlePriority = 0x40;
+    private const uint NormalPriority = 0x20;
+    private const uint TokenQuery = 0x0008;
+    private const int TokenUserClass = 1;
+    private const int TokenElevationClass = 20;
     private const uint WmClose = 0x0010;
     private const uint GwOwner = 4;
     private const uint CreateNewConsole = 0x0010;
@@ -45,6 +49,54 @@ internal static partial class Control
             throw new WindowsFault("process-changed", "The process changed after DevShift checked it.");
         }
         return handle;
+    }
+
+    private static readonly Lazy<(uint Session, byte[]? User)> Self = new(() =>
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        if (!ProcessIdToSessionId((uint)Environment.ProcessId, out var session)
+            || !OpenProcessToken(self.SafeHandle, TokenQuery, out var token)) return (0, null);
+        using (token) return (session, UserOf(token));
+    });
+
+    // Only processes that run as this user, in this session and without elevation are DevShift's to throttle or pause.
+    internal static bool Owned(SafeProcessHandle process, int pid)
+    {
+        if (!ProcessIdToSessionId((uint)pid, out var session) || session != Self.Value.Session || Self.Value.User is not { } user) return false;
+        if (!OpenProcessToken(process, TokenQuery, out var token)) return false;
+        using (token)
+        {
+            return GetTokenInformation(token, TokenElevationClass, out int elevated, sizeof(int), out _) && elevated == 0
+                && UserOf(token) is { } owner && owner.AsSpan().SequenceEqual(user);
+        }
+    }
+
+    internal static bool Owned(int pid)
+    {
+        using var handle = OpenProcess(QueryLimited, false, pid);
+        return !handle.IsInvalid && Owned(handle, pid);
+    }
+
+    private static byte[]? UserOf(SafeAccessTokenHandle token)
+    {
+        GetTokenInformation(token, TokenUserClass, 0, 0, out var size);
+        if (size <= 0) return null;
+        var buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            if (!GetTokenInformation(token, TokenUserClass, buffer, size, out _)) return null;
+            var sid = Marshal.ReadIntPtr(buffer);
+            var bytes = new byte[GetLengthSid(sid)];
+            Marshal.Copy(sid, bytes, 0, bytes.Length);
+            return bytes;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static void RequireOwned(SafeProcessHandle process, int pid)
+    {
+        if (!Owned(process, pid))
+            throw new WindowsFault("process-protected", "It runs as administrator or as another user, so DevShift left it alone.");
     }
 
     internal static object Close(int pid, string started)
@@ -96,6 +148,7 @@ internal static partial class Control
     internal static object Throttle(int pid, string started)
     {
         using var process = Open(pid, started, SetInformation);
+        RequireOwned(process, pid);
         var priority = GetPriorityClass(process);
         if (priority == 0) throw new WindowsFault("process-access", "Windows did not let DevShift read the process priority.");
         var previous = new PowerThrottlingState { Version = 1 };
@@ -117,10 +170,21 @@ internal static partial class Control
         return new { changed = true };
     }
 
+    // Children started while their parent was throttled inherit its idle priority, though not efficiency mode.
+    internal static object Lift(int pid, string started)
+    {
+        using var process = Open(pid, started, SetInformation);
+        if (GetPriorityClass(process) != IdlePriority) return new { changed = false };
+        if (!SetPriorityClass(process, NormalPriority))
+            throw new WindowsFault("process-access", "Windows denied DevShift permission to restore the process.");
+        return new { changed = true };
+    }
+
     // NtSuspendProcess is undocumented, but Resource Monitor and Process Explorer rely on it. Suspends nest, so each pause needs one resume.
     internal static object Pause(int pid, string started)
     {
         using var process = Open(pid, started, SuspendResume | SetQuota);
+        RequireOwned(process, pid);
         var before = WorkingSet(process);
         if (NtSuspendProcess(process) != 0)
             throw new WindowsFault("process-access", "Windows denied DevShift permission to pause the process.");
@@ -277,6 +341,25 @@ internal static partial class Control
 
     [DllImport("ntdll.dll", ExactSpelling = true)]
     private static extern int NtResumeProcess(SafeProcessHandle process);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, out int information, int length, out int returned);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, nint information, int length, out int returned);
+
+    [DllImport("advapi32.dll", ExactSpelling = true)]
+    private static extern int GetLengthSid(nint sid);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint pid, out uint session);
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);

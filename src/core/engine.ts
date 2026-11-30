@@ -15,12 +15,17 @@ interface Review {
   steps: JournalStep[]
   /** Plaintext until sealed at execution. Never journaled. */
   secrets: Map<string, string>
+  /** Steps that start unticked, so ticking them is what gets remembered. */
+  unticked: ReadonlySet<string>
 }
 
 const phaseName = (direction: Mode) => direction === 'gaming' ? 'Gaming Mode' : 'Development Mode'
 const preparation = (direction: Mode): Phase => direction === 'gaming' ? 'PREPARING_GAMING' : 'PREPARING_DEVELOPMENT'
 const switching = (direction: Mode): Phase => direction === 'gaming' ? 'SWITCHING_TO_GAMING' : 'RESTORING_DEVELOPMENT'
 const keyOf = (step: JournalStep) => step.key ?? step.id
+const done = (outcome: JournalStep['development']) => outcome.status === 'succeeded' || outcome.status === 'skipped'
+const isPaused = (step: JournalStep) => step.captured.kind === 'pause' && step.gaming.effect !== 'none' && !done(step.development)
+  && step.captured.paused?.length !== 0
 const canRetry = (step: JournalStep, direction: Mode) =>
   direction === 'gaming' ? ['pending', 'running', 'failed'].includes(step.gaming.status)
     : step.gaming.effect !== 'none' && !['succeeded', 'skipped'].includes(step.development.status)
@@ -38,6 +43,7 @@ export class Engine {
   private device: Device | null = null
   private scanPromise: Promise<Device> | null = null
   private installedAt = 0
+  private interrupted = false
 
   constructor(private readonly store: Store, private readonly host: Host, private readonly publish: (state: SwitchState) => void = () => {}) {
     this.cycle = store.active()
@@ -46,6 +52,7 @@ export class Engine {
       this.cycle.summary = 'An earlier switch was interrupted. Review the saved actions before continuing.'
       this.log(this.cycle, 'Recovery required', this.cycle.summary, 'failed')
       this.save(this.cycle)
+      this.interrupted = true
     }
   }
 
@@ -55,7 +62,7 @@ export class Engine {
       const last = this.store.latest()
       return {
         mode: 'development', phase: last?.phase === 'PARTIAL_SUCCESS' ? last.phase : 'DEVELOPMENT',
-        direction: last?.direction ?? null, busy: this.busy, hasSnapshot: false,
+        direction: last?.direction ?? null, busy: this.busy, hasSnapshot: false, pausedApps: 0,
         transactionId: last?.id ?? null, progress: last?.steps.filter(step => step.gaming.effect !== 'none')
           .map(step => item(step, 'development')) ?? [],
         updatedAt: last?.updatedAt ?? null, summary: last?.summary ?? 'Ready to review a switch.',
@@ -65,7 +72,7 @@ export class Engine {
     const mode = cycle.phase === 'GAMING' || cycle.phase === 'PARTIAL_SUCCESS' || hasChanges ? 'gaming' : 'development'
     return {
       mode, phase: cycle.phase, direction: cycle.direction, busy: this.busy, hasSnapshot: true,
-      transactionId: cycle.id,
+      transactionId: cycle.id, pausedApps: cycle.steps.filter(isPaused).length,
       progress: [
         ...cycle.steps.filter(step => cycle.direction === 'gaming' || step.gaming.effect !== 'none').map(step => item(step, cycle.direction)),
         ...(cycle.direction === 'gaming' ? cycle.blocked.map((message, index) => ({
@@ -129,6 +136,7 @@ export class Engine {
       cycle,
       secrets: new Map(plan.steps.flatMap(step => step.secret ? [[step.id, step.secret] as const] : [])),
       estimates: new Map(plan.steps.map(step => [step.id, step.memoryBytes] as const)),
+      unticked: new Set(plan.steps.flatMap(step => step.suggested === false ? [step.id] : [])),
     }
   }
 
@@ -140,7 +148,9 @@ export class Engine {
         if (!active || !['RECOVERY_REQUIRED', 'FAILED', 'PARTIAL_SUCCESS'].includes(active.phase))
           throw new UserError('There is no pending recovery to close.')
         const token = randomUUID()
-        this.reviewPlan = { token, target, expires: Date.now() + 120_000, cycle: active, steps: [], direction: 'development', secrets: new Map() }
+        this.reviewPlan = {
+          token, target, expires: Date.now() + 120_000, cycle: active, steps: [], direction: 'development', secrets: new Map(), unticked: new Set(),
+        }
         return { token, direction: 'development', recovery: true, keep: true, items: [],
           notices: ['This closes recovery and keeps all current Windows settings and workloads. You can review the saved history afterward.'] }
       }
@@ -149,8 +159,9 @@ export class Engine {
       let direction: Mode
       let secrets = new Map<string, string>()
       let estimates: Map<string, number | null> | null = null
+      let unticked: ReadonlySet<string> = new Set()
       if (!active && target === 'gaming') {
-        ({ cycle, secrets, estimates } = this.prepareGaming(device))
+        ({ cycle, secrets, estimates, unticked } = this.prepareGaming(device))
         direction = 'gaming'
       } else if (active && target === 'development') {
         cycle = active
@@ -163,8 +174,9 @@ export class Engine {
       const steps = cycle.steps.filter(step => canRetry(step, direction))
       if (direction === 'development') steps.reverse()
       const token = randomUUID()
-      this.reviewPlan = { token, target, expires: Date.now() + 120_000, cycle, steps, direction, secrets }
-      const skipped = estimates ? new Set(this.store.skips) : new Set<string>()
+      this.reviewPlan = { token, target, expires: Date.now() + 120_000, cycle, steps, direction, secrets, unticked }
+      const skipped = new Set(estimates ? this.store.skips : [])
+      const picked = new Set(estimates ? this.store.picks : [])
       const notices = direction === 'gaming' ? [...cycle.blocked, ...cycle.notices] : [
         'Projects and services from the saved snapshot restart only if their current configuration still matches.',
         'A different power plan selected since the switch stays in place.',
@@ -174,7 +186,8 @@ export class Engine {
       return {
         token, direction, recovery: active?.phase === 'RECOVERY_REQUIRED' || target === 'resume', keep: false,
         items: steps.map(step => ({
-          ...item(step, direction), status: 'pending', message: '', selected: !skipped.has(keyOf(step)),
+          ...item(step, direction), status: 'pending', message: '',
+          selected: unticked.has(step.id) ? picked.has(keyOf(step)) : !skipped.has(keyOf(step)),
           ...(estimates ? { memoryBytes: estimates.get(step.id) ?? null } : {}),
         })),
         notices,
@@ -182,13 +195,16 @@ export class Engine {
     })
   }
 
-  private rememberChoices(steps: JournalStep[], skipped: Set<string>) {
+  private rememberChoices(steps: JournalStep[], skipped: Set<string>, unticked: ReadonlySet<string>) {
     const skips = new Set(this.store.skips)
+    const picks = new Set(this.store.picks)
     for (const step of steps) {
-      if (skipped.has(step.id)) skips.add(keyOf(step))
-      else skips.delete(keyOf(step))
+      const [choices, remember] = unticked.has(step.id) ? [picks, !skipped.has(step.id)] : [skips, skipped.has(step.id)]
+      if (remember) choices.add(keyOf(step))
+      else choices.delete(keyOf(step))
     }
     this.store.skips = [...skips].slice(-200)
+    this.store.picks = [...picks].slice(-200)
   }
 
   async execute(token: string, skip: readonly string[] = []): Promise<SwitchState> {
@@ -219,7 +235,7 @@ export class Engine {
         const fresh = this.prepareGaming(device).cycle
         if (JSON.stringify([fresh.steps, fresh.blocked, fresh.originalPower]) !== JSON.stringify([cycle.steps, cycle.blocked, cycle.originalPower]))
           throw new UserError('Approved workloads or power settings changed after review. Open an updated preview.')
-        this.rememberChoices(cycle.steps, skipped)
+        this.rememberChoices(cycle.steps, skipped, review.unticked)
         cycle.steps = cycle.steps.filter(step => !skipped.has(step.id))
         for (const step of cycle.steps) {
           const secret = review.secrets.get(step.id)
@@ -290,6 +306,8 @@ export class Engine {
       // Record the intent before touching Windows, so an interruption is recoverable.
       effect = 'possible'
       step[direction] = { status: 'running', message: 'Waiting for Windows verification.', effect, time: timestamp() }
+      // Changing it again means it needs restoring again, even if it was restored after an interruption.
+      if (direction === 'gaming') step.development = pending()
       this.save(cycle)
       const result = await decision.run()
       if (result.skipped) return report('skipped', result.message ?? 'Windows left it unchanged.')
@@ -311,6 +329,38 @@ export class Engine {
       this.log(cycle, step.label, message, 'failed')
       this.save(cycle)
     }
+  }
+
+  /** Resuming is always safe, so it needs no preview. Other Gaming Mode changes stay in place. */
+  async resumePaused() {
+    await this.exclusive(async () => {
+      const cycle = this.cycle
+      const paused = cycle?.steps.filter(isPaused) ?? []
+      if (!cycle || !paused.length) throw new UserError('No apps are paused.')
+      for (const step of paused) await this.apply(cycle, step, 'development')
+      const resumed = paused.every(step => step.development.status === 'succeeded')
+      cycle.summary = resumed ? 'Paused apps were resumed. Other Gaming Mode changes stay in place.'
+        : 'Some paused apps could not be resumed. Review them before retrying.'
+      this.log(cycle, 'Resume paused apps', cycle.summary, resumed ? 'succeeded' : 'failed')
+      this.save(cycle)
+    })
+  }
+
+  /** A paused app can't respond to anyone, so after an interruption it is resumed before the recovery review. */
+  async resumeInterrupted() {
+    if (!this.interrupted) return
+    this.interrupted = false
+    await this.exclusive(async () => {
+      const cycle = this.cycle
+      if (!cycle) return
+      for (const step of cycle.steps.filter(isPaused)) {
+        await this.apply(cycle, step, 'development')
+        if (step.gaming.status === 'running' && step.development.status === 'succeeded') {
+          step.gaming = { ...step.gaming, status: 'failed', message: 'DevShift was interrupted, so it resumed this app.', time: timestamp() }
+          this.save(cycle)
+        }
+      }
+    })
   }
 
   private editAllowed() {

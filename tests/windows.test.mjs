@@ -13,7 +13,7 @@ import { groupWorkloads } from '../dist/shared/workload-groups.js'
 import { defaultSettings } from '../dist/core/model.js'
 import { Store } from '../dist/core/store.js'
 import { createConfiguration } from '../dist/main/node-runtime.js'
-import { Windows } from '../dist/main/windows.js'
+import { Windows, WindowsHost } from '../dist/main/windows.js'
 
 const exec = promisify(execFile)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -230,6 +230,61 @@ test('Windows helper reads the host and rejects a critical service before contro
   await assert.rejects(helper.service('Spooler', 'a'.repeat(64), 'stop', 1), /outside the supported/)
   console.log(JSON.stringify({ build: scan.build, installedTools: scan.installed.length, serviceCandidates: scan.services.length, activePlan: active.name }))
 })
+
+test('Windows helper throttles, pauses and restores a process tree the user owns, and leaves system processes alone',
+  { skip: process.platform !== 'win32', timeout: 60_000 }, async context => {
+    const host = new WindowsHost(helper)
+    // The parent starts a child on request, so the child is born while the parent is throttled.
+    const parentCode = "const { spawn } = require('node:child_process');" +
+      "require('node:readline').createInterface({ input: process.stdin }).on('line', line => {" +
+      "  if (line === 'spawn') console.log(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid);" +
+      "  else console.log('pong') })"
+    const parent = spawn(process.execPath, ['-e', parentCode], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    let childPid = null
+    context.after(() => {
+      if (childPid) try { process.kill(childPid) } catch {}
+      parent.kill()
+    })
+    const replies = []
+    parent.stdout.setEncoding('utf8').on('data', text => replies.push(...text.split(/\r?\n/).filter(Boolean)))
+    const ask = async (line, timeout = 5_000) => {
+      const count = replies.length
+      parent.stdin.write(line + '\n')
+      return until(() => replies.length > count ? replies.at(-1) : null, Boolean, 'Reply to ' + line, timeout)
+    }
+    const identity = async pid => {
+      const row = await until(() => helper.process(pid), row => !!row?.started, 'Process ' + pid)
+      assert.equal(row.owned, true)
+      return { pid: row.pid, started: row.started, path: row.path }
+    }
+    const priorities = async pids => (await powershell('(Get-Process -Id ' + pids.join(',') + ' | ForEach-Object { [string]$_.PriorityClass }) -join \',\'')).stdout.trim()
+    // A thread blocked inside Windows, such as on a pipe read, shows as suspended only once it would return to the app.
+    const suspended = async pid => Number((await powershell('@((Get-Process -Id ' + pid + ').Threads | Where-Object { [string]$_.WaitReason -eq \'Suspended\' }).Count')).stdout) > 0
+
+    await ask('ping')
+    const first = await identity(parent.pid)
+    const throttle = await host.throttleApp([first])
+    assert.deepEqual(throttle.throttled.map(entry => entry.priority), [0x20])
+    assert.equal(await priorities([parent.pid]), 'Idle')
+
+    childPid = Number(await ask('spawn'))
+    const child = await identity(childPid)
+    assert.equal(await priorities([childPid]), 'Idle')
+    assert.deepEqual(await host.unthrottleApp(throttle.throttled, [child]), { changed: true })
+    assert.equal(await priorities([parent.pid, childPid]), 'Normal,Normal')
+
+    const pause = await host.pauseApp([first, child])
+    assert.equal(pause.paused.length, 2)
+    assert.ok(await suspended(parent.pid) && await suspended(childPid))
+    await assert.rejects(ask('ping', 1_000), /timed out/)
+    assert.deepEqual(await host.resumeApp(pause.paused), { changed: true })
+    assert.equal(await ask('ping'), 'pong')
+    assert.ok(!await suspended(parent.pid))
+
+    const system = (await helper.scan()).processes.find(row => row.name.toLowerCase() === 'services.exe')
+    const refused = await host.pauseApp([{ pid: system.pid, started: system.started, path: 'C:\\Windows\\System32\\services.exe' }])
+    assert.deepEqual([refused.changed, refused.skipped, refused.paused], [false, true, []])
+  })
 
 test('desktop shows a startup splash, respects motion preferences, and expands actual editor processes',
   { skip: process.platform !== 'win32', timeout: 65_000 }, async context => {

@@ -24,7 +24,7 @@ const labels: Record<string, string> = {
   'docker desktop.exe': 'Docker Desktop', 'com.docker.backend.exe': 'Docker Desktop backend',
   'vmmemwsl.exe': 'WSL virtual machine', 'wslhost.exe': 'WSL host', 'wsl.exe': 'WSL',
   'emulator.exe': 'Android Emulator', 'adb.exe': 'Android Debug Bridge',
-  'vbcscompiler.exe': 'C# compiler server', 'msbuild.exe': 'MSBuild',
+  'vbcscompiler.exe': 'C# compiler server', 'msbuild.exe': 'MSBuild', 'iisexpress.exe': 'IIS Express',
 }
 
 export function classify(process: RawProcess, processes: Map<number, RawProcess>): Category | null {
@@ -87,6 +87,19 @@ function childrenOf(processes: RawProcess[]) {
   return children
 }
 
+/** The processes that started this one, nearest first. */
+export function lineage(process: RawProcess, processes: RawProcess[]) {
+  const byPid = new Map(processes.map(entry => [entry.pid, entry]))
+  const chain: RawProcess[] = []
+  const seen = new Set([process.pid])
+  for (let current = process, parent = byPid.get(process.parentPid); parent && !seen.has(parent.pid) && bornAfter(parent, current);
+    current = parent, parent = byPid.get(parent.parentPid)) {
+    seen.add(parent.pid)
+    chain.push(parent)
+  }
+  return chain
+}
+
 export function processTree(root: RawProcess, processes: RawProcess[], children = childrenOf(processes)) {
   const tree = [root]
   const seen = new Set([root.pid])
@@ -114,6 +127,16 @@ export function privateMemoryOf(processes: RawProcess[]) {
 
 export interface AppInstance { root: RawProcess; members: RawProcess[]; label: string }
 
+/** Numbers repeated labels, such as a second Visual Studio window, so each entry can be told apart. */
+function numbering() {
+  const counts = new Map<string, number>()
+  return (label: string) => {
+    const seen = (counts.get(label) ?? 0) + 1
+    counts.set(label, seen)
+    return seen > 1 ? label + ' (' + seen + ')' : label
+  }
+}
+
 export function editorApps(processes: RawProcess[]): AppInstance[] {
   const byPid = new Map(processes.map(process => [process.pid, process]))
   const children = childrenOf(processes)
@@ -122,17 +145,41 @@ export function editorApps(processes: RawProcess[]): AppInstance[] {
     const parent = byPid.get(process.parentPid)
     return !(parent && parent.path && sameFile(parent.path, process.path) && bornAfter(parent, process))
   })
-  const counts = new Map<string, number>()
+  const numbered = numbering()
   return roots.map(root => {
     const name = root.name.toLowerCase()
     const solution = /^(devenv|ssms)\.exe$/.test(name)
       ? root.args?.slice(1).find(arg => /\.(sln|slnx|slnf|ssmssln)$/i.test(arg)) : undefined
     let label = labels[name] ?? basename(root.name, '.exe')
     if (solution) label += ' · ' + win32.basename(solution).replace(/\.[^.]+$/, '')
-    const seen = (counts.get(label) ?? 0) + 1
-    counts.set(label, seen)
-    return { root, members: processTree(root, processes, children), label: seen > 1 ? label + ' (' + seen + ')' : label }
+    return { root, members: processTree(root, processes, children), label: numbered(label) }
   })
+}
+
+const keptRunning = new Set<Category>(['Database', 'Build tool', 'Emulator'])
+
+/**
+ * Development tools that DevShift recognizes but has no way to close and restore, one entry per app.
+ * Only processes this user owns are included, because Windows wouldn't let DevShift throttle the others.
+ */
+export function knownApps(processes: RawProcess[], excluded: ReadonlySet<number>): AppInstance[] {
+  const byPid = new Map(processes.map(process => [process.pid, process]))
+  const children = childrenOf(processes)
+  const candidates = processes.filter(process => {
+    if (excluded.has(process.pid) || process.owned !== true || !process.path || !process.started) return false
+    const category = classify(process, byPid)
+    return !!category && keptRunning.has(category) && !isBuildServer(process) && !isLocalDb(process)
+  }).sort((a, b) => a.started!.localeCompare(b.started!))
+  const covered = new Set<number>()
+  const numbered = numbering()
+  const apps: AppInstance[] = []
+  for (const root of candidates) {
+    if (covered.has(root.pid)) continue
+    const members = processTree(root, processes, children).filter(member => !excluded.has(member.pid))
+    for (const member of members) covered.add(member.pid)
+    apps.push({ root, members, label: numbered(labels[root.name.toLowerCase()] ?? basename(root.name, '.exe')) })
+  }
+  return apps
 }
 
 /**

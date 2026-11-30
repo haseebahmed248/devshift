@@ -8,7 +8,7 @@ namespace DevShift.Windows;
 
 internal sealed record ProcessInfo(
     string Name, int Pid, int ParentPid, string? Path, string? Started, ulong? MemoryBytes, ulong? PrivateMemoryBytes, long? CpuTicks,
-    string[]? Args, string? Cwd);
+    string[]? Args, string? Cwd, bool? Owned);
 internal sealed record InstalledTool(string Name, string? Version, string Source);
 
 internal static partial class Inventory
@@ -67,7 +67,7 @@ internal static partial class Inventory
                 ulong? privateBytes = privateMemory.TryGetValue(pid, out var bytes) ? bytes : null;
                 if (!DevelopmentExecutable().IsMatch(name))
                 {
-                    result.Add(new(name, pid, Convert.ToInt32(row["ParentProcessId"]), null, Creation(row), workingSet, privateBytes, null, null, null));
+                    result.Add(new(name, pid, Convert.ToInt32(row["ParentProcessId"]), null, Creation(row), workingSet, privateBytes, null, null, null, null));
                     continue;
                 }
 
@@ -85,7 +85,8 @@ internal static partial class Inventory
                     name, pid, Convert.ToInt32(row["ParentProcessId"]),
                     row["ExecutablePath"] as string, Creation(row), workingSet, privateBytes, cpu,
                     Arguments(row["CommandLine"] as string),
-                    RuntimeExecutable().IsMatch(name) ? Control.CurrentDirectory(pid) : null));
+                    RuntimeExecutable().IsMatch(name) ? Control.CurrentDirectory(pid) : null,
+                    Control.Owned(pid)));
             }
         }
 

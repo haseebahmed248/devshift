@@ -31,17 +31,18 @@ Every switch is previewed before anything changes and journaled to disk, so an i
 - **Editors.** Closes VS Code, Visual Studio, SQL Server Management Studio, and JetBrains IDEs as if you closed their windows, then reopens them when you switch back. VS Code keeps your unsaved files. If an editor asks you to save, DevShift leaves it open.
 - **Dev servers.** Stops commands such as `npm run dev`, `vite`, `next dev`, `dotnet watch`, or `manage.py runserver` with Ctrl+C, then runs each one again in a terminal window, in the same folder, when you return.
 - **Build servers and LocalDB.** Stops idle .NET build and compiler servers and SQL Server LocalDB. Both start again on their own when something needs them.
+- **Tools it can't close.** Android emulators, IIS Express, build tools, and databases you started yourself keep running in efficiency mode at low priority, so they stop competing with your game. A dev server that DevShift can't restart can be paused instead, which gives its memory back until you switch back. Pausing starts unticked, because a paused app can't respond.
 - **Power.** Switches Windows 11 to the Best performance power mode while you play, and can also activate a gaming power plan. Both are restored afterward.
 - **A preview you control.** The preview shows what each action frees in memory. Untick anything you want to keep running, and DevShift remembers your choice next time.
 - **Database services.** Stops approved SQL Server, PostgreSQL, MySQL, MariaDB, MongoDB, Redis, and Memurai services in dependency order, and starts them again when you return. This needs start and stop permission on each service, which usually means running DevShift as administrator.
-- **Crash-safe recovery.** If a switch is interrupted, DevShift offers to resume it, restore your setup, or keep the current state on its next start.
+- **Crash-safe recovery.** If a switch is interrupted, DevShift resumes any paused apps as soon as it starts again, then offers to resume the switch, restore your setup, or keep the current state.
 - **Start at login.** In **Settings**, enable **Start DevShift when Windows starts** to open in the tray at sign-in. DevShift shows its window if an interrupted switch needs recovery. You can also disable startup in Windows Settings or Task Manager.
 - **Live dashboard, activity history, a tray menu, and a portable build.**
 
 ### Not yet
 
 - Docker Desktop and WSL
-- Android emulators
+- Closing Android emulators. For now they keep running in efficiency mode.
 - Controlling Windows services without running as administrator
 
 See the [roadmap](#roadmap).
@@ -68,7 +69,7 @@ To build a portable copy, run `npm.cmd run package:windows`, then open `out\DevS
 
 ## Use it
 
-1. Choose **Gaming**. The preview lists what DevShift will close or stop and how much memory each frees. Untick anything you want to keep, then confirm.
+1. Choose **Gaming**. The preview lists what DevShift will close, stop, pause, or throttle and how much memory each frees. Untick anything you want to keep, then confirm.
 2. When you're done playing, choose **Development**. DevShift reopens your editors, restarts your dev servers, and restores your power settings. **Activity** shows which actions succeeded, failed, or were skipped.
 
 Optional setup:
@@ -77,7 +78,7 @@ Optional setup:
 - To change the gaming power mode or add a gaming power plan, open **Settings**.
 - For a Node project that needs a verified graceful shutdown, choose **Add Node workload**. See [Node projects](#node-projects).
 
-You can also switch from the tray icon. Press <kbd>F5</kbd> to refresh, <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>3</kbd> to change views, and <kbd>Ctrl</kbd>+<kbd>,</kbd> to open Settings.
+You can also switch from the tray icon, and **Resume paused apps** there resumes them without undoing the rest of Gaming Mode. Press <kbd>F5</kbd> to refresh, <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>3</kbd> to change views, and <kbd>Ctrl</kbd>+<kbd>,</kbd> to open Settings.
 
 ## Node projects
 
@@ -104,6 +105,7 @@ DevShift launches the entry file directly with Node and uses the file's folder a
 - **Journal before acting.** Each action is written to a local SQLite journal before DevShift touches Windows, so an interrupted switch can be recovered.
 - **Check identity every time.** Right before each action, DevShift matches processes by PID, start time, and path, and services by a fingerprint of their configuration.
 - **Never force.** Editors get the same close request as clicking their close buttons, dev servers get Ctrl+C, and only idle build servers are stopped. Anything that doesn't stop is left running.
+- **Only your own apps.** DevShift throttles and pauses only apps that run as you, without administrator rights. It never touches Windows services, DevShift itself, or the editor or terminal it runs from.
 - **Respect your changes.** If you change a service, power plan, or power mode while gaming, or reopen an editor yourself, restoring leaves your change in place.
 - **No elevation, no telemetry.** DevShift never asks for administrator rights and sends nothing over the network. The commands it needs to restart editors and dev servers are stored only encrypted with Windows DPAPI, and labels in the UI and history never include command arguments.
 

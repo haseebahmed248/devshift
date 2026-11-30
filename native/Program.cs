@@ -86,6 +86,8 @@ internal static partial class Program
                     when ProcessArguments(pid, started, out var target) && PriorityClass(priority, out var priorityClass)
                     && ThrottleMask(control, out var controlMask) && ThrottleMask(state, out var stateMask) && (stateMask & ~controlMask) == 0
                     => Control.Unthrottle(target, started, priorityClass, controlMask, stateMask),
+                ["lift", var pid, var started] when ProcessArguments(pid, started, out var target)
+                    => Control.Lift(target, started),
                 ["pause", var pid, var started] when ProcessArguments(pid, started, out var target)
                     => Control.Pause(target, started),
                 ["resume", var pid, var started] when ProcessArguments(pid, started, out var target)

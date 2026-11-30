@@ -40,6 +40,22 @@ const developerPc = () => [
   process(400, 10, 'sqlservr.exe', 'C:\\Program Files\\Microsoft SQL Server\\170\\LocalDB\\Binn\\sqlservr.exe', ['sqlservr.exe', '-c'], 250, 11),
 ]
 
+const emulator = 'C:\\Android\\emulator\\emulator.exe'
+const qemu = 'C:\\Android\\emulator\\qemu\\qemu-system-x86_64.exe'
+const python = 'C:\\Python32\\python.exe'
+
+/** Apps Gaming Mode can't close: the Android Emulator, a dev server whose folder can't be read, and an elevated database. */
+const keptRunning = () => [
+  process(500, 10, 'emulator.exe', emulator, [emulator, '-avd', 'Pixel'], 40, 13, { owned: true }),
+  process(501, 500, 'qemu-system-x86_64.exe', qemu, [qemu], 2000, 14, { owned: true }),
+  process(600, 10, 'python.exe', python, [python, 'C:\\work\\api\\manage.py', 'runserver'], 300, 15, { owned: true }),
+  process(700, 10, 'postgres.exe', 'C:\\pg\\bin\\postgres.exe', ['postgres.exe', '-D', 'C:\\pg\\data'], 400, 16, { owned: false }),
+]
+
+/** A process started after the switch, with a creation time in the same format Windows reports. */
+const startedNow = (pid, parentPid, name, path) =>
+  ({ ...process(pid, parentPid, name, path, [path], 10, 0, { owned: true }), started: new Date(Date.now() + 60_000).toISOString().replace('Z', '0000Z') })
+
 function setup(context, { selfPid, leaveOpen = [], extra = [] } = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'devshift-switch-'))
   const path = join(folder, 'test.sqlite')
@@ -97,6 +113,22 @@ function setup(context, { selfPid, leaveOpen = [], extra = [] } = {}) {
       remove(identities.map(identity => identity.pid))
       return { changed: true }
     },
+    async throttleApp(identities) {
+      world.calls.push('throttle:' + identities.map(identity => identity.pid).join(','))
+      return { changed: true, throttled: identities.map(identity => ({ ...identity, priority: 0x20, controlMask: 0, stateMask: 0 })) }
+    },
+    async unthrottleApp(throttled, born) {
+      world.calls.push('unthrottle:' + throttled.map(entry => entry.pid).join(',') + (born.length ? ' lift:' + born.map(entry => entry.pid).join(',') : ''))
+      return { changed: true }
+    },
+    async pauseApp(identities) {
+      world.calls.push('pause:' + identities.map(identity => identity.pid).join(','))
+      return { changed: true, paused: identities }
+    },
+    async resumeApp(identities) {
+      world.calls.push('resume:' + identities.map(identity => identity.pid).join(','))
+      return { changed: true }
+    },
     async changePowerMode(expected, next) {
       assert.deepEqual(expected, world.modes)
       world.calls.push('power-mode:' + next.ac + '/' + next.dc)
@@ -111,7 +143,7 @@ function setup(context, { selfPid, leaveOpen = [], extra = [] } = {}) {
     changeService: unexpected('changeService'), changePower: unexpected('changePower'),
     stopNode: unexpected('stopNode'), startNode: unexpected('startNode'),
   }
-  return { store, path, world, engine: new Engine(store, host) }
+  return { store, path, world, host, engine: new Engine(store, host) }
 }
 
 test('closes editors, stops dev servers, build servers, and LocalDB, then restores everything in reverse', async context => {
@@ -189,4 +221,78 @@ test('names dev servers without exposing their arguments', () => {
   assert.equal(devServerLabel(runtime([node, 'C:\\work\\api\\node_modules\\nodemon\\bin\\nodemon.js', secret], 'C:\\work\\api')), 'node nodemon.js · api')
   const watch = { ...process(2, 0, 'dotnet.exe', 'C:\\dotnet\\dotnet.exe', ['dotnet.exe', 'watch', 'run'], null, 1), cwd: 'C:\\work\\Api' }
   assert.equal(devServerLabel(watch), 'dotnet watch · Api')
+})
+
+test('throttles and pauses the apps it cannot close, then restores them in reverse', async context => {
+  const { store, world, engine } = setup(context, { extra: keptRunning() })
+  const review = await engine.review('gaming')
+  assert.deepEqual(review.items.map(item => item.label).slice(4), ['SQL Server LocalDB', 'python manage.py', 'Android Emulator', 'Power mode'])
+  const paused = review.items.find(item => item.label === 'python manage.py')
+  const throttled = review.items.find(item => item.label === 'Android Emulator')
+  assert.deepEqual([paused.selected, paused.memoryBytes], [false, 300 * MB])
+  assert.deepEqual([throttled.selected, throttled.memoryBytes], [true, null])
+  assert.ok(review.notices.includes('Left running: PostgreSQL.'))
+  assert.ok(review.notices.some(notice => notice.startsWith('Paused apps can’t respond')))
+
+  await engine.execute(review.token)
+  assert.deepEqual(world.calls.slice(5, 7), ['pause:600', 'throttle:500,501'])
+  assert.ok(!world.calls.some(call => call.includes('700')))
+  assert.equal(engine.state().pausedApps, 1)
+
+  // Anything the emulator starts while throttled inherits its idle priority.
+  world.processes.push(startedNow(502, 501, 'adb.exe', 'C:\\Android\\platform-tools\\adb.exe'))
+  const restore = await engine.review('development')
+  assert.deepEqual(restore.items.map(item => item.label).slice(0, 4), ['Power mode', 'Android Emulator', 'python manage.py', 'SQL Server LocalDB'])
+  await engine.execute(restore.token)
+  assert.deepEqual(world.calls.slice(9, 11), ['unthrottle:500,501 lift:502', 'resume:600'])
+
+  assert.deepEqual(store.picks.map(key => key.split(':')[0]), ['pause'])
+  assert.equal((await engine.review('gaming')).items.find(item => item.label === 'python manage.py').selected, true)
+})
+
+test('never throttles or pauses DevShift or the processes that started it', async context => {
+  const devshift = process(800, 600, 'electron.exe', 'C:\\work\\devshift\\electron.exe', null, 120, 17, { owned: true })
+  const { engine } = setup(context, { selfPid: 800, extra: [...keptRunning(), devshift] })
+  const review = await engine.review('gaming')
+  assert.ok(!review.items.some(item => item.label === 'python manage.py'))
+  assert.ok(review.items.some(item => item.label === 'Android Emulator'))
+})
+
+test('resumes paused apps from the tray without undoing the rest of Gaming Mode', async context => {
+  const { world, engine } = setup(context, { extra: keptRunning() })
+  await engine.execute((await engine.review('gaming')).token)
+  await engine.resumePaused()
+  assert.equal(world.calls.at(-1), 'resume:600')
+  assert.deepEqual([engine.state().mode, engine.state().pausedApps], ['gaming', 0])
+  await assert.rejects(engine.resumePaused(), /No apps are paused/)
+
+  const restore = await engine.review('development')
+  assert.ok(!restore.items.some(item => item.label === 'python manage.py'))
+  await engine.execute(restore.token)
+  assert.equal(world.calls.filter(call => call.startsWith('resume:')).length, 1)
+})
+
+test('resumes apps paused by an interrupted switch as soon as DevShift starts again', async context => {
+  const { store, world, host, engine } = setup(context, { extra: keptRunning() })
+  await engine.execute((await engine.review('gaming')).token)
+  const journal = store.active()
+  const step = journal.steps.find(entry => entry.captured.kind === 'pause')
+  journal.phase = 'SWITCHING_TO_GAMING'
+  step.gaming = { ...step.gaming, status: 'running', message: '' }
+  delete step.captured.paused
+  store.save(journal, true)
+
+  const afterCrash = new Engine(store, host)
+  assert.equal(afterCrash.state().pausedApps, 1)
+  await afterCrash.resumeInterrupted()
+  assert.equal(world.calls.at(-1), 'resume:600')
+  assert.deepEqual([afterCrash.state().phase, afterCrash.state().pausedApps], ['RECOVERY_REQUIRED', 0])
+  assert.equal(store.active().steps.find(entry => entry.id === step.id).gaming.message, 'DevShift was interrupted, so it resumed this app.')
+  assert.ok(!(await afterCrash.review('development')).items.some(item => item.id === step.id))
+
+  // Continuing the switch pauses it again, so restoring has to resume it again.
+  await afterCrash.execute((await afterCrash.review('resume')).token)
+  assert.equal(world.calls.at(-1), 'pause:600')
+  await afterCrash.execute((await afterCrash.review('development')).token)
+  assert.equal(world.calls.filter(call => call === 'resume:600').length, 2)
 })
