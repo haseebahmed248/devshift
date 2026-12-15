@@ -1,13 +1,36 @@
 import { useState } from 'react'
-import type { FormEvent } from 'react'
+import type { FormEvent, KeyboardEvent } from 'react'
 import { bestPerformanceMode, betterPerformanceMode } from '../shared/contracts.js'
 import type { Dashboard, FileChoice, Settings, Workload } from '../shared/contracts.js'
+import { invalidSwitchShortcut, supportsSwitchShortcut, switchShortcutHint } from '../shared/switch-shortcut.js'
 import { Dialog, ErrorBanner } from './ui.js'
 
 export function Preferences({ data, busy, error, close, save }: {
   data: Dashboard; busy: boolean; error: string | null; close: () => void; save: (settings: Settings) => void
 }) {
   const [settings, setSettings] = useState(data.settings)
+  const [shortcutError, setShortcutError] = useState<string | null>(null)
+
+  function recordShortcut(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) return
+    event.preventDefault()
+    if (event.key === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+      event.currentTarget.blur()
+      setShortcutError(null)
+      return
+    }
+    if (event.repeat || event.nativeEvent.isComposing || ['Control', 'Alt', 'Shift'].includes(event.key)) return
+
+    const key = /^Digit[0-9]$/.test(event.code) ? event.code.slice(-1) : event.key.toUpperCase()
+    const keys = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', key].filter(Boolean).join('+')
+    if (event.metaKey || event.getModifierState('AltGraph') || event.location === 3 || event.code.startsWith('Numpad') || !supportsSwitchShortcut(keys)) {
+      setShortcutError(invalidSwitchShortcut)
+      return
+    }
+    setSettings(current => ({ ...current, switchShortcutKeys: keys }))
+    setShortcutError(null)
+  }
+
   return <Dialog title="Settings" onClose={close} busy={busy}>
     <ErrorBanner error={error} />
     <form onSubmit={event => { event.preventDefault(); save(settings) }} className="form">
@@ -35,6 +58,14 @@ export function Preferences({ data, busy, error, close, save }: {
         onChange={event => setSettings({ ...settings, minimizeToTray: event.target.checked })} />Keep DevShift in the tray when I close the window</label>
       <label className="inline-field"><input type="checkbox" checked={settings.startAtLogin}
         onChange={event => setSettings({ ...settings, startAtLogin: event.target.checked })} />Start DevShift when Windows starts</label>
+      <label className="inline-field"><input type="checkbox" checked={settings.switchShortcut}
+        onChange={event => setSettings({ ...settings, switchShortcut: event.target.checked })} />Enable global switch shortcut</label>
+      <label>Shortcut keys
+        <input type="text" readOnly value={settings.switchShortcutKeys} onKeyDown={recordShortcut} disabled={busy}
+          aria-describedby="switch-shortcut-help" />
+      </label>
+      <p id="switch-shortcut-help" className="dialog-summary">Focus the field and press a new shortcut. {switchShortcutHint}</p>
+      <ErrorBanner error={shortcutError} />
       <div className="dialog-footer"><button type="button" className="button" onClick={close} disabled={busy}>Cancel</button>
         <button className="button primary" disabled={busy}>Save settings</button></div>
     </form>

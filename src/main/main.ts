@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, session, Tray } from 'electron'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, session, Tray } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
@@ -6,7 +6,8 @@ import { Engine } from '../core/engine.js'
 import { errorMessage, UserError } from '../core/model.js'
 import { Store } from '../core/store.js'
 import { channels, gamingPowerModes } from '../shared/contracts.js'
-import type { ReviewTarget, Settings, SwitchState } from '../shared/contracts.js'
+import type { Dashboard, ReviewTarget, Settings, SwitchState } from '../shared/contracts.js'
+import { invalidSwitchShortcut, supportsSwitchShortcut } from '../shared/switch-shortcut.js'
 import { createConfiguration, NodeRuntime } from './node-runtime.js'
 import type { Secrets } from './node-runtime.js'
 import { PerformanceMonitor } from './performance.js'
@@ -29,6 +30,7 @@ let tray: Tray | null = null
 let store: Store | null = null
 let engine: Engine | null = null
 let quitting = false
+let registeredSwitchShortcut: string | null = null
 let brandIcon: Electron.NativeImage
 
 function trayIcon(gaming: boolean) {
@@ -54,22 +56,41 @@ function showWindow() {
   window.focus()
 }
 
+function showReview(target: ReviewTarget) {
+  if (quitting || !window || window.isDestroyed() || !pointsToFile(window.webContents.getURL(), entry)) return
+  showWindow()
+  window.webContents.send(channels.trayReview, target)
+}
+
+function reserveSwitchShortcut(keys: string, controller: Engine) {
+  return globalShortcut.register(keys, () => {
+    if (registeredSwitchShortcut !== keys) return
+    const state = controller.state()
+    if (!state.busy) showReview(state.hasSnapshot ? 'development' : 'gaming')
+  })
+}
+
+function setRegisteredSwitchShortcut(keys: string | null) {
+  if (registeredSwitchShortcut && registeredSwitchShortcut !== keys) globalShortcut.unregister(registeredSwitchShortcut)
+  registeredSwitchShortcut = keys
+}
+
+function unavailableShortcut(keys: string) {
+  return `${keys} is unavailable. Another app may already be using it.`
+}
+
 function refreshTray(state: SwitchState) {
   if (!tray || tray.isDestroyed()) return
   const mode = state.mode === 'gaming' ? 'Gaming' : 'Development'
   const label = state.phase === 'RECOVERY_REQUIRED' ? 'Recovery required' : state.busy ? 'Switch in progress' : mode + ' Mode'
-  const review = (target: ReviewTarget) => {
-    showWindow()
-    window?.webContents.send(channels.trayReview, target)
-  }
   tray.setImage(trayIcon(state.mode === 'gaming'))
   tray.setToolTip('DevShift · ' + label)
   tray.setContextMenu(Menu.buildFromTemplate([
     { label, enabled: false },
     { label: 'Open dashboard', click: showWindow },
     { type: 'separator' },
-    { label: 'Switch to Gaming Mode', enabled: !state.busy && !state.hasSnapshot, click: () => review('gaming') },
-    { label: 'Switch to Development Mode', enabled: !state.busy && state.hasSnapshot, click: () => review('development') },
+    { label: 'Switch to Gaming Mode', enabled: !state.busy && !state.hasSnapshot, click: () => showReview('gaming') },
+    { label: 'Switch to Development Mode', enabled: !state.busy && state.hasSnapshot, click: () => showReview('development') },
     { label: 'Resume paused apps', enabled: !state.busy && state.pausedApps > 0, click: () => {
       void engine?.resumePaused().catch(showWindow)
     } },
@@ -122,7 +143,14 @@ function registerIpc(controller: Engine, local: Store, resetScanTimer: () => voi
     })
   }
 
-  on(channels.dashboard, refresh => controller.dashboard(refresh === true))
+  on(channels.dashboard, async (refresh): Promise<Dashboard> => {
+    const data = await controller.dashboard(refresh === true)
+    const { switchShortcut, switchShortcutKeys } = data.settings
+    if (switchShortcut && switchShortcutKeys !== registeredSwitchShortcut) {
+      return { ...data, switchShortcutError: supportsSwitchShortcut(switchShortcutKeys) ? unavailableShortcut(switchShortcutKeys) : invalidSwitchShortcut }
+    }
+    return data
+  })
   on(channels.review, target => {
     if (target !== 'gaming' && target !== 'development' && target !== 'resume' && target !== 'keep') throw invalid()
     return controller.review(target)
@@ -137,18 +165,37 @@ function registerIpc(controller: Engine, local: Store, resetScanTimer: () => voi
     return controller.approve(id, approved)
   })
   on(channels.preferences, async input => {
-    const { gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin } = payload(input)
+    const { gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin, switchShortcut, switchShortcutKeys } = payload(input)
     if ((gamingPlan !== null && !uuid(gamingPlan)) || (gamingPowerMode !== null && !powerModeChoice(gamingPowerMode))
       || typeof scanInterval !== 'number' || ![5_000, 10_000, 30_000, 60_000].includes(scanInterval)
       || typeof minimizeToTray !== 'boolean'
-      || typeof startAtLogin !== 'boolean') throw invalid()
-    const previous = local.settings.startAtLogin
-    await controller.preferences({ gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin } satisfies Settings)
+      || typeof startAtLogin !== 'boolean'
+      || typeof switchShortcut !== 'boolean') throw invalid()
+    if (!supportsSwitchShortcut(switchShortcutKeys)) throw new UserError(invalidSwitchShortcut)
+    const settings: Settings = { gamingPlan, gamingPowerMode, scanInterval, minimizeToTray, startAtLogin, switchShortcut, switchShortcutKeys }
+    const previous = local.settings
+    const shortcutChanged = switchShortcutKeys !== previous.switchShortcutKeys
+    let reserved = false
+    try {
+      await controller.preferences(settings, () => {
+        if (switchShortcutKeys === registeredSwitchShortcut || (!switchShortcut && !shortcutChanged)) return
+        // Keep the current binding until Windows accepts the new one and the settings save succeeds.
+        reserved = reserveSwitchShortcut(switchShortcutKeys, controller)
+        if (!reserved && (shortcutChanged || !previous.switchShortcut)) throw new UserError(unavailableShortcut(switchShortcutKeys))
+      })
+    } catch (error) {
+      if (reserved) globalShortcut.unregister(switchShortcutKeys)
+      throw error
+    }
+    if (!switchShortcut) {
+      if (reserved) globalShortcut.unregister(switchShortcutKeys)
+      setRegisteredSwitchShortcut(null)
+    } else if (reserved) setRegisteredSwitchShortcut(switchShortcutKeys)
     resetScanTimer()
-    if (startAtLogin === previous) return
+    if (startAtLogin === previous.startAtLogin) return
     try { applyLoginItem(startAtLogin) }
     catch (error) {
-      local.settings = { ...local.settings, startAtLogin: previous }
+      local.settings = { ...local.settings, startAtLogin: previous.startAtLogin }
       throw error
     }
   })
@@ -275,6 +322,10 @@ async function start() {
   tray = new Tray(trayIcon(false))
   tray.on('click', showWindow)
   refreshTray(controller.state())
+  const { switchShortcut, switchShortcutKeys } = local.settings
+  if (switchShortcut && supportsSwitchShortcut(switchShortcutKeys) && reserveSwitchShortcut(switchShortcutKeys, controller)) {
+    setRegisteredSwitchShortcut(switchShortcutKeys)
+  }
   void controller.resumeInterrupted().catch(() => undefined)
   await window.loadFile(entry)
 }
@@ -288,7 +339,11 @@ else {
     if (engine?.state().busy) { event.preventDefault(); return }
     quitting = true
   })
-  app.on('will-quit', () => { tray?.destroy(); store?.close() })
+  app.on('will-quit', () => {
+    setRegisteredSwitchShortcut(null)
+    tray?.destroy()
+    store?.close()
+  })
   void app.whenReady().then(start).catch(error => {
     dialog.showErrorBox('DevShift could not start', errorMessage(error, 'Check the local DevShift files and Windows permissions.'))
     app.quit()

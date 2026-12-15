@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { classify, stopOrder, workloadRows } from '../dist/core/discovery.js'
 import { groupWorkloads } from '../dist/shared/workload-groups.js'
+import { defaultSwitchShortcutKeys, supportsSwitchShortcut } from '../dist/shared/switch-shortcut.js'
 import { Engine } from '../dist/core/engine.js'
 import { defaultSettings, UserError } from '../dist/core/model.js'
 import { Store } from '../dist/core/store.js'
@@ -273,4 +274,39 @@ test('saves the start at login setting', context => {
   assert.equal(store.settings.startAtLogin, false)
   store.settings = { ...store.settings, startAtLogin: true }
   assert.equal(store.settings.startAtLogin, true)
+})
+
+test('enables the global switch shortcut for older settings and remembers opting out', context => {
+  const { store, open } = setup(context)
+  const { switchShortcut, switchShortcutKeys, ...saved } = store.settings
+  store.settings = saved
+  assert.equal(open().settings.switchShortcut, true)
+  assert.equal(open().settings.switchShortcutKeys, defaultSwitchShortcutKeys)
+
+  store.settings = { ...store.settings, switchShortcut: false, switchShortcutKeys: 'Ctrl+Shift+F8' }
+  const reopened = open().settings
+  assert.equal(reopened.switchShortcut, false)
+  assert.equal(reopened.switchShortcutKeys, 'Ctrl+Shift+F8')
+})
+
+test('allows custom switch shortcuts while protecting Windows and common input shortcuts', () => {
+  for (const keys of [defaultSwitchShortcutKeys, 'Ctrl+Alt+Shift+7', 'Ctrl+Alt+F2', 'Ctrl+Shift+F8', 'Ctrl+Alt+Shift+F11']) {
+    assert.ok(supportsSwitchShortcut(keys), keys)
+  }
+  for (const keys of [
+    'Alt+Tab', 'Alt+F4', 'Ctrl+Alt+Tab', 'Ctrl+Alt+Delete', 'Ctrl+Shift+Escape', 'Win+D', 'Super+Ctrl+Shift+F8', 'Ctrl+C',
+    'Ctrl+Shift+N', 'Ctrl+Alt+D', 'Alt+Shift+PrintScreen', 'Ctrl+Shift+F3', 'Ctrl+Alt+Shift+Numpad5', 'Ctrl+Alt+Shift+F12',
+    'Ctrl+Alt+Shift+Fx', 'Ctrl+Ctrl+Alt+Shift+A', 'Ctrl+Alt+Shift+D\n', null, 123,
+  ]) {
+    assert.equal(supportsSwitchShortcut(keys), false, String(keys))
+  }
+})
+
+test('rejects a shortcut reservation before saving preferences', async context => {
+  const { engine, store } = setup(context)
+  const previous = store.settings
+  await assert.rejects(engine.preferences({ ...previous, switchShortcutKeys: 'Ctrl+Shift+F8' }, () => {
+    throw new UserError('Shortcut unavailable')
+  }), /Shortcut unavailable/)
+  assert.deepEqual(store.settings, previous)
 })

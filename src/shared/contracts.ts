@@ -62,6 +62,8 @@ export interface Settings {
   scanInterval: number
   minimizeToTray: boolean
   startAtLogin: boolean
+  switchShortcut: boolean
+  switchShortcutKeys: string
 }
 
 export interface OperationItem {
@@ -111,6 +113,7 @@ export interface Dashboard {
   workloads: Workload[]
   installed: InstalledTool[]
   settings: Settings
+  switchShortcutError?: string
   history: TimelineEntry[]
   power: { active: string | null; plans: PowerPlan[] }
   powerMode: PowerModeState | null

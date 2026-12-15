@@ -12,6 +12,7 @@ Notable changes to DevShift are listed here. The format follows [Keep a Changelo
 - Gaming Mode runs development tools it can't close, such as Android emulators, IIS Express, and databases you started yourself, in efficiency mode at low priority. Dev servers it can't restart can be paused instead.
 - Paused apps resume as soon as DevShift starts after an interrupted switch, and the tray menu can resume them at any time.
 - Setting to start DevShift automatically when Windows starts, minimized directly to the tray.
+- Customizable global shortcut to open the switch preview, with an on/off setting and a default of Ctrl+Alt+Shift+D.
 - `npm.cmd run measure:actions`, which measures how throttling and pausing apps affect a game on your PC.
 
 ### Fixed

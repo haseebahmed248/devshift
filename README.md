@@ -78,7 +78,9 @@ Optional setup:
 - To change the gaming power mode or add a gaming power plan, open **Settings**.
 - For a Node project that needs a verified graceful shutdown, choose **Add Node workload**. See [Node projects](#node-projects).
 
-You can also switch from the tray icon, and **Resume paused apps** there resumes them without undoing the rest of Gaming Mode. Press <kbd>F5</kbd> to refresh, <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>3</kbd> to change views, and <kbd>Ctrl</kbd>+<kbd>,</kbd> to open Settings.
+You can also switch from the tray icon, and **Resume paused apps** there resumes them without undoing the rest of Gaming Mode. The default global shortcut, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>, opens the switch preview while DevShift is running. To change it, focus **Shortcut keys** in **Settings**, press a new combination, and save. DevShift rejects reserved Windows shortcuts and bindings already taken by another app. Use Ctrl+Alt+Shift with a letter or a top-row number, or Ctrl with Alt, Shift, or both and an available function key from F1 through F11. The global shortcut can also be turned off in **Settings**.
+
+Press <kbd>F5</kbd> to refresh, <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>3</kbd> to change views, and <kbd>Ctrl</kbd>+<kbd>,</kbd> to open Settings.
 
 ## Node projects
 

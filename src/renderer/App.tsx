@@ -81,13 +81,16 @@ export function App() {
       if (next.busy) setAwaitingSwitch(false)
       setState(next)
     })
-    const removeTray = window.devshift.onReview(review)
     const removeScan = window.devshift.onScanDue(() => { void load(true) })
-    return () => { removeState(); removeTray(); removeScan() }
-  }, [load, review])
+    return () => { removeState(); removeScan() }
+  }, [load])
 
   const disabled = working || Boolean(state?.busy)
   const locked = disabled || Boolean(state?.hasSnapshot)
+  useEffect(() => {
+    if (!overlay && !disabled) return window.devshift?.onReview(review)
+  }, [disabled, overlay, review])
+
   const go = useCallback((next: Page) => {
     if (page === next) return
     setPage(next)
@@ -202,7 +205,7 @@ export function App() {
 
           <div key={page} className="workbench">
             <div className="main-pane">
-              {!overlay && <ErrorBanner error={error} />}
+              {!overlay && <ErrorBanner error={error ?? data?.switchShortcutError ?? null} />}
               {!data || !state ? <div className="surface"><Empty>{error ? 'Use Refresh to scan Windows again.' : 'Reading Windows workloads and power plans…'}</Empty></div>
                 : <>
                   {canRecover && <section className="recovery">
@@ -296,7 +299,7 @@ export function App() {
         <div className="dialog-footer"><button className="button primary" onClick={dismiss} disabled={disabled}>Done</button></div>
       </Dialog>}
 
-      {overlay === 'preferences' && data && <Preferences data={data} busy={disabled} error={error} close={dismiss}
+      {overlay === 'preferences' && data && <Preferences data={data} busy={disabled} error={error ?? data.switchShortcutError ?? null} close={dismiss}
         save={settings => { void run(async () => { await window.devshift.preferences(settings); await load(); dismiss() }) }} />}
 
       {overlay === 'register' && data && <Register workloads={data.workloads} busy={disabled} error={error} close={dismiss} run={run}

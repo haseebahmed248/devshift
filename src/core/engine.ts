@@ -382,11 +382,12 @@ export class Engine {
     })
   }
 
-  async preferences(settings: Settings) {
+  async preferences(settings: Settings, beforeSave?: () => void) {
     await this.exclusive(async () => {
       this.reviewPlan = null
       if (settings.gamingPlan && !(await this.read()).scan.power.plans.some(plan => plan.id === settings.gamingPlan))
         throw new UserError('Select a power plan currently installed in Windows.')
+      beforeSave?.()
       this.store.settings = settings
     })
   }

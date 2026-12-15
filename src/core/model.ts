@@ -2,6 +2,7 @@ import { bestPerformanceMode } from '../shared/contracts.js'
 import type {
   Category, InstalledTool, Mode, OperationItem, Phase, PowerModeState, PowerPlan, Settings, TimelineEntry, Workload,
 } from '../shared/contracts.js'
+import { defaultSwitchShortcutKeys } from '../shared/switch-shortcut.js'
 
 export interface RawProcess {
   name: string
@@ -176,7 +177,10 @@ export interface Cycle {
   summary: string
 }
 
-export const defaultSettings: Settings = { gamingPlan: null, gamingPowerMode: bestPerformanceMode, scanInterval: 10_000, minimizeToTray: true, startAtLogin: false }
+export const defaultSettings: Settings = {
+  gamingPlan: null, gamingPowerMode: bestPerformanceMode, scanInterval: 10_000,
+  minimizeToTray: true, startAtLogin: false, switchShortcut: true, switchShortcutKeys: defaultSwitchShortcutKeys,
+}
 export const nodeCategory: Category = 'Runtime'
 export const serviceKey = (name: string) => 'service:' + name.toLowerCase()
 export const pending = (): Outcome => ({ status: 'pending', message: '', effect: 'none', time: null })
