@@ -27,14 +27,21 @@ const labels: Record<string, string> = {
   'vbcscompiler.exe': 'C# compiler server', 'msbuild.exe': 'MSBuild', 'iisexpress.exe': 'IIS Express',
 }
 
-export function classify(process: RawProcess, processes: Map<number, RawProcess>): Category | null {
-  const { name, args } = process
+/** The category of a recognized executable, without reading its command line. */
+export function executableCategory(name: string): Category | null {
   if (editors.test(name)) return 'Editor'
   if (databases.test(name)) return 'Database'
   if (infra.test(name)) return 'Infrastructure'
   if (build.test(name)) return 'Build tool'
   if (emulators.test(name)) return 'Emulator'
-  if (!runtimes.test(name) || !args) return null
+  return runtimes.test(name) ? 'Runtime' : null
+}
+
+export function classify(process: RawProcess, processes: Map<number, RawProcess>): Category | null {
+  const { name, args } = process
+  const category = executableCategory(name)
+  if (category !== 'Runtime') return category
+  if (!args) return null
 
   const target = args.slice(1).some(value => devEntry.test(value)
     || /(?:^|[\\/])manage\.py$/i.test(value)

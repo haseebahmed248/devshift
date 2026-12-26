@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { OperationItem, TimelineEntry } from '../shared/contracts.js'
 
@@ -88,13 +88,29 @@ export function ActionList({ items, showStatus, skipped, toggle }: {
 }
 
 export function HistoryList({ entries }: { entries: TimelineEntry[] }) {
+  const [copyResult, setCopyResult] = useState<{ id: string; message: string; pending: boolean } | null>(null)
+  async function copyReport(id: string) {
+    setCopyResult({ id, message: 'Copying…', pending: true })
+    try {
+      await window.devshift.copyReport(id)
+      setCopyResult({ id, message: 'Copied to clipboard', pending: false })
+    } catch {
+      setCopyResult({ id, message: 'Could not copy report', pending: false })
+    }
+  }
   if (!entries.length) return <Empty>Mode switches and recovery attempts will appear here.</Empty>
   return (
     <ul className="history-list">
       {entries.map(entry => (
         <li key={entry.id}>
           <span className={'history-marker marker-' + entry.status} aria-hidden="true" />
-          <div><strong>{entry.title}</strong><p>{entry.message}</p></div>
+          <div><strong>{entry.title}</strong><p>{entry.message}</p>
+            {entry.report && entry.status !== 'pending' && <div className="history-report">
+              <button className="button button-compact" type="button" disabled={copyResult?.pending}
+                onClick={() => { void copyReport(entry.id) }}>Copy report</button>
+              <span role="status">{copyResult?.id === entry.id ? copyResult.message : ''}</span>
+            </div>}
+          </div>
           <div className="history-result"><OutcomeBadge status={entry.status} /><time dateTime={entry.time}>{displayTime(entry.time)}</time></div>
         </li>
       ))}

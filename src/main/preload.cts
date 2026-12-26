@@ -3,6 +3,7 @@ import type { DevShiftApi } from '../shared/contracts.js'
 
 const api: DevShiftApi = {
   dashboard: refresh => ipcRenderer.invoke('devshift:dashboard', refresh),
+  copyReport: id => ipcRenderer.invoke('devshift:copy-report', id),
   review: target => ipcRenderer.invoke('devshift:review', target),
   execute: (token, skip) => ipcRenderer.invoke('devshift:execute', token, skip),
   approve: (id, approved) => ipcRenderer.invoke('devshift:approve', id, approved),

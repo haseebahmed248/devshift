@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, session, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, session, Tray } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
@@ -113,6 +113,7 @@ function syncLoginItem(local: Store) {
 
 function registerIpc(controller: Engine, local: Store, resetScanTimer: () => void) {
   const choices = new Map<string, { path: string; kind: 'executable' | 'entry'; expires: number }>()
+  let copyingReport = false
   const on = (channel: string, handler: (...args: unknown[]) => unknown) => {
     ipcMain.handle(channel, async (event, ...args: unknown[]) => {
       if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
@@ -123,6 +124,19 @@ function registerIpc(controller: Engine, local: Store, resetScanTimer: () => voi
   }
 
   on(channels.dashboard, refresh => controller.dashboard(refresh === true))
+  on(channels.copyReport, async id => {
+    if (!uuid(id)) throw invalid()
+    const entry = local.recent().find(item => item.id === id)
+    if (typeof entry?.report !== 'string' || entry.status === 'pending') throw new UserError('This resource report is unavailable.')
+    if (copyingReport) throw new UserError('Wait for the previous report copy to finish.')
+    copyingReport = true
+    try {
+      await clipboard.writeText(entry.report)
+      const copied = await clipboard.readText()
+      if (copied.replace(/\r\n/g, '\n') !== entry.report.replace(/\r\n/g, '\n'))
+        throw new UserError('Windows could not copy this resource report. Try again.')
+    } finally { copyingReport = false }
+  })
   on(channels.review, target => {
     if (target !== 'gaming' && target !== 'development' && target !== 'resume' && target !== 'keep') throw invalid()
     return controller.review(target)
@@ -221,6 +235,8 @@ async function start() {
   const controller = new Engine(local, new WindowsHost(windows, runtime, local, secrets), state => {
     window?.webContents.send(channels.progress, state)
     refreshTray(state)
+  }, () => {
+    if (window?.isVisible() && !window.isMinimized()) window.webContents.send(channels.scanDue)
   })
   engine = controller
   window = new BrowserWindow({
@@ -286,6 +302,7 @@ else {
   app.on('window-all-closed', () => app.quit())
   app.on('before-quit', event => {
     if (engine?.state().busy) { event.preventDefault(); return }
+    try { engine?.cancelResourceReport() } catch {} // Pending reports are finalized on the next launch.
     quitting = true
   })
   app.on('will-quit', () => { tray?.destroy(); store?.close() })

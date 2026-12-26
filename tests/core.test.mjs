@@ -198,6 +198,29 @@ test('previews before writing, stops only approved workloads, persists a private
   await assert.rejects(recovered.review('development'), /unavailable/)
 })
 
+test('resource reports omit managed project labels and database instance names', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store, engine, host, services } = setup(context)
+  services[0].path = 'C:\\Database\\postgres.exe'
+  services[1].path = 'C:\\Database\\mysqld.exe'
+  services[2].path = 'C:\\Database\\private-project.exe'
+  host.measureResources = async () => ({ cpu: 10, availableMemory: 2 ** 30, totalMemory: 8 * 2 ** 30,
+    windowsVersion: '10.0.26300', cpuModel: 'Test CPU' })
+  await engine.approve('service:postgresql-x64-18', true)
+  await engine.approve('service:mysql', true)
+  await engine.approve('service:mongodb', true)
+  await engine.execute((await engine.review('gaming')).token)
+  context.mock.timers.tick(10_000)
+  await new Promise(resolve => setImmediate(resolve))
+  const report = store.recent().find(entry => entry.title === 'Gaming resource report').report
+  assert.match(report, /Stopped Node\.js \(Runtime\)/)
+  assert.match(report, /Stopped postgres\.exe \(Database\)/)
+  assert.match(report, /Stopped mysqld\.exe \(Database\)/)
+  assert.match(report, /Stopped Database service \(Database\)/)
+  for (const value of [project.label, project.entry, 'postgresql-x64-18', 'C:\\Database', fakeSecret, 'node:api', 'private-project'])
+    assert.ok(!report.includes(value), value)
+})
+
 test('rejects stale confirmations and changed service approvals', async context => {
   const { store, engine, services, calls } = setup(context)
   await engine.approve('service:mysql', true)

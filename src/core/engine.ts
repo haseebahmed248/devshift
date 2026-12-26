@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type { Dashboard, Mode, OperationItem, Phase, ReviewTarget, Settings, SwitchPreview, SwitchState } from '../shared/contracts.js'
+import type { Dashboard, Mode, OperationItem, Phase, ReviewTarget, Settings, SwitchPreview, SwitchState, TimelineEntry } from '../shared/contracts.js'
 import { decide, planGaming, verify as verifyStep } from './actions.js'
 import { sameFile } from './discovery.js'
 import { errorMessage, ongoing, pending, serviceKey, timestamp, UserError } from './model.js'
-import type { Cycle, Device, Host, JournalStep, NodeWorkload } from './model.js'
+import type { Cycle, Device, Host, JournalStep, NodeWorkload, ResourceReading } from './model.js'
+import { affectedApps, reportSummary, resourceReport, resourceReportTitle } from './resource-report.js'
 import type { Store } from './store.js'
 
 interface Review {
@@ -44,9 +45,19 @@ export class Engine {
   private scanPromise: Promise<Device> | null = null
   private installedAt = 0
   private interrupted = false
+  private pendingReport: { timer: NodeJS.Timeout; finish: (after: ResourceReading | null, cancelled?: boolean) => void } | null = null
 
-  constructor(private readonly store: Store, private readonly host: Host, private readonly publish: (state: SwitchState) => void = () => {}) {
+  constructor(private readonly store: Store, private readonly host: Host, private readonly publish: (state: SwitchState) => void = () => {},
+    private readonly publishHistory: () => void = () => {}) {
     this.cycle = store.active()
+    if (this.cycle) {
+      const pendingReports = this.cycle.history.filter(entry => entry.title === resourceReportTitle && entry.status === 'pending')
+      for (const entry of pendingReports) {
+        entry.status = 'skipped'
+        entry.message = 'After-switch readings were unavailable before DevShift exited.'
+      }
+      if (pendingReports.length) this.store.save(this.cycle, true)
+    }
     if (this.cycle && ongoing.has(this.cycle.phase)) {
       this.cycle.phase = 'RECOVERY_REQUIRED'
       this.cycle.summary = 'An earlier switch was interrupted. Review the saved actions before continuing.'
@@ -113,6 +124,61 @@ export class Engine {
     this.store.save(cycle, active)
     this.cycle = active ? cycle : null
     this.publish(this.state())
+  }
+
+  private async measureResources() {
+    try { return await this.host.measureResources?.() ?? null }
+    catch { return null }
+  }
+
+  private prepareResourceReport(cycle: Cycle, before: ResourceReading | null, apps: string[]) {
+    const entry: TimelineEntry = {
+      id: randomUUID(), time: timestamp(), title: resourceReportTitle,
+      message: 'Waiting for the system to settle…', status: 'pending',
+      report: resourceReport(before, null, apps),
+    }
+    cycle.history.push(entry)
+    // Schedule only after the switch's final journal write succeeds. While the timer runs,
+    // a new confirmed operation can cancel it without waiting or saving stale cycle data.
+    return () => {
+      // A sleeping PC could wake long after the timer was due. Avoid comparing a stale reading.
+      const deadline = Date.now() + 30_000
+      let saveFailures = 0
+      const pending = {
+        timer: setTimeout(() => {
+          if (Date.now() > deadline) { pending.finish(null); return }
+          void this.measureResources().then(after => pending.finish(Date.now() <= deadline ? after : null)).catch(() => undefined)
+        }, 10_000),
+        finish: (after: ResourceReading | null, cancelled = false) => {
+          if (this.pendingReport !== pending || this.cycle !== cycle) return
+          if (entry.status === 'pending') {
+            entry.message = cancelled ? 'After-switch readings were cancelled before completion.' : reportSummary(before, after)
+            entry.report = resourceReport(before, after, apps)
+            entry.status = (before?.availableMemory != null && after?.availableMemory != null)
+              || (before?.cpu != null && after?.cpu != null) ? 'succeeded' : 'skipped'
+          }
+          try { this.store.save(cycle, true) }
+          catch {
+            // Keep the captured reading for a retry or the next normal cycle save. A report
+            // write failure must never prevent a recovery or keep Windows workloads paused.
+            if (cancelled) this.pendingReport = null
+            else if (++saveFailures < 3) pending.timer = setTimeout(() => pending.finish(after), 1000).unref()
+            return
+          }
+          this.pendingReport = null
+          try { this.publishHistory() } catch {} // Activity also refreshes on the next dashboard request.
+        },
+      }
+      pending.timer.unref()
+      this.pendingReport = pending
+    }
+  }
+
+  cancelResourceReport() {
+    const pending = this.pendingReport
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pending.finish(null, true)
   }
 
   private async exclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -219,6 +285,7 @@ export class Engine {
       const { cycle, direction } = review
       const skipped = new Set(skip)
       if (review.target === 'keep' && this.cycle?.id === cycle.id) {
+        this.cancelResourceReport()
         cycle.direction = 'development'
         cycle.phase = 'PARTIAL_SUCCESS'
         cycle.summary = 'Recovery closed. Current Windows settings and workloads were preserved.'
@@ -245,6 +312,7 @@ export class Engine {
         throw new UserError('The saved transaction changed. Review it again.')
       }
       const steps = review.target === 'gaming' && firstAttempt ? cycle.steps : review.steps.filter(step => !skipped.has(step.id))
+      this.cancelResourceReport()
 
       cycle.direction = direction
       cycle.phase = preparation(direction)
@@ -260,7 +328,10 @@ export class Engine {
       cycle.summary = direction === 'gaming' ? 'Applying approved changes.' : 'Restoring captured workloads.'
       this.save(cycle)
 
-      for (const step of steps) await this.apply(cycle, step, direction)
+      const measure = direction === 'gaming' && !!this.host.measureResources
+      const before = measure ? await this.measureResources() : null
+      const changed: JournalStep[] = []
+      for (const step of steps) if (await this.apply(cycle, step, direction)) changed.push(step)
       let verificationFailed = false
       try { this.verify(cycle, direction, await this.read()) }
       catch (error) {
@@ -280,7 +351,10 @@ export class Engine {
           : !applicable.length ? phaseName(direction) + ' is active. No system changes were needed.'
             : phaseName(direction) + ' is active. Windows state was verified.'
       this.log(cycle, phaseName(direction), cycle.summary, failed ? 'failed' : partial ? 'skipped' : 'succeeded')
+      const scheduleReport = measure ? this.prepareResourceReport(cycle, before,
+        affectedApps(changed.filter(step => step.gaming.status === 'succeeded'), device)) : null
       this.save(cycle, direction === 'gaming' || failed)
+      scheduleReport?.()
     })
     return this.state()
   }
@@ -313,6 +387,7 @@ export class Engine {
       if (result.skipped) return report('skipped', result.message ?? 'Windows left it unchanged.')
       effect = result.changed ? 'verified' : prior.effect
       report('succeeded', result.changed ? decision.success : 'The requested state was already present.')
+      return result.changed
     } catch (error) {
       if (error instanceof UserError && error.unchanged) effect = prior.effect
       if (step[direction].status === 'running' || step[direction].status === prior.status)
@@ -337,6 +412,7 @@ export class Engine {
       const cycle = this.cycle
       const paused = cycle?.steps.filter(isPaused) ?? []
       if (!cycle || !paused.length) throw new UserError('No apps are paused.')
+      this.cancelResourceReport()
       for (const step of paused) await this.apply(cycle, step, 'development')
       const resumed = paused.every(step => step.development.status === 'succeeded')
       cycle.summary = resumed ? 'Paused apps were resumed. Other Gaming Mode changes stay in place.'

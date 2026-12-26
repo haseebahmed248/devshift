@@ -9,6 +9,7 @@ Notable changes to DevShift are listed here. The format follows [Keep a Changelo
 - Gaming Mode closes editors and stops dev servers, .NET build servers, and SQL Server LocalDB, then reopens and restarts them when you switch back.
 - Gaming Mode switches Windows 11 to the Best performance power mode and restores the previous mode afterward.
 - The preview shows how much memory each action frees, and remembers what you untick.
+- Activity reports the actual change in available RAM and total CPU usage after a Gaming switch, with a privacy-safe report you can copy.
 - Gaming Mode runs development tools it can't close, such as Android emulators, IIS Express, and databases you started yourself, in efficiency mode at low priority. Dev servers it can't restart can be paused instead.
 - Paused apps resume as soon as DevShift starts after an interrupted switch, and the tray menu can resume them at any time.
 - Setting to start DevShift automatically when Windows starts, minimized directly to the tray.

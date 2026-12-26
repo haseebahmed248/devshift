@@ -80,6 +80,8 @@ export interface TimelineEntry {
   title: string
   message: string
   status: StepStatus
+  /** A plain-text resource report containing only shareable details. */
+  report?: string
 }
 
 export interface SwitchState {
@@ -145,6 +147,7 @@ export interface DevShiftApi {
   registerNode: (data: NodeRegistration) => Promise<void>
   launchNode: (id: string) => Promise<void>
   removeNode: (id: string) => Promise<void>
+  copyReport: (id: string) => Promise<void>
   quit: () => Promise<void>
   onScanDue: (listener: () => void) => () => void
   onPerformance: (listener: (samples: PerformanceSample[]) => void) => () => void
@@ -162,6 +165,7 @@ export const channels = {
   registerNode: 'devshift:register-node',
   launchNode: 'devshift:launch-node',
   removeNode: 'devshift:remove-node',
+  copyReport: 'devshift:copy-report',
   quit: 'devshift:quit',
   scanDue: 'devshift:scan-due',
   performance: 'devshift:performance',

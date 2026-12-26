@@ -102,8 +102,17 @@ export interface ChangeResult {
 export interface ThrottleResult extends ChangeResult { throttled: Throttled[] }
 export interface PauseResult extends ChangeResult { paused: Identity[] }
 
+export interface ResourceReading {
+  cpu: number | null
+  availableMemory: number | null
+  totalMemory: number | null
+  windowsVersion: string
+  cpuModel: string
+}
+
 export interface Host {
   read: (includeInstalled?: boolean) => Promise<Device>
+  measureResources?: () => Promise<ResourceReading>
   changeService: (name: string, fingerprint: string, action: 'start' | 'stop', expectedPid: number) => Promise<ChangeResult>
   changePower: (expected: string, next: string) => Promise<ChangeResult>
   changePowerMode: (expected: PowerModes, next: PowerModes) => Promise<ChangeResult>
