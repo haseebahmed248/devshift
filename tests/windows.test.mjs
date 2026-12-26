@@ -166,6 +166,13 @@ function powershell(code) {
   return exec(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', code], { windowsHide: true })
 }
 
+async function hasWindow(instance) {
+  const { processInfo } = await instance.browser.send('SystemInfo.getProcessInfo')
+  const pid = processInfo.find(entry => entry.type === 'browser')?.id ?? instance.child.pid
+  const { stdout } = await powershell(`(Get-Process -Id ${pid}).MainWindowHandle -ne 0`)
+  return stdout.trim() === 'True'
+}
+
 async function exitWindow(instance) {
   await instance.ui.evaluate(() => {
     const button = document.querySelector('button[aria-label="Quit DevShift"]')
@@ -432,6 +439,79 @@ test('desktop shows a startup splash, respects motion preferences, and expands a
     await exitWindow(instance)
   })
 
+test('records actual Gaming resource readings while the window is hidden',
+  { skip: process.platform !== 'win32', timeout: 65_000 }, async context => {
+    const profile = await mkdtemp(join(tmpdir(), 'devshift-resource-report-'))
+    const store = new Store(join(profile, 'devshift.sqlite'))
+    store.settings = { ...defaultSettings, scanInterval: 60_000 }
+    store.close()
+    let instance
+    context.after(async () => {
+      if (instance) {
+        instance.ui.close()
+        instance.browser.close()
+        if (!exited(instance.child)) instance.child.kill()
+      }
+      await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 })
+    })
+    instance = await launch(profile, testBinary, ['--hidden'])
+    const { ui } = instance
+    await rendered(ui, 'Development Mode')
+    assert.equal(await hasWindow(instance), false)
+    await ui.evaluate(() => {
+      window.reportPerformancePackets = 0
+      window.devshift.onPerformance(samples => { if (samples.length) window.reportPerformancePackets++ })
+    })
+    // Approve no workload or power changes on the host. The real sampling still runs.
+    async function switchTo(target) {
+      await ui.evaluate(mode => {
+        window.reportSwitchResult = null
+        void window.devshift.review(mode).then(preview => window.devshift.execute(preview.token,
+          mode === 'gaming' ? preview.items.map(item => item.id) : [])).then(
+          state => { window.reportSwitchResult = { state } }, error => { window.reportSwitchResult = { error: error.message } })
+      }, target)
+      const result = await until(() => ui.evaluate(() => window.reportSwitchResult), Boolean, 'Confirmed ' + target + ' switch', 20_000)
+      assert.ok(result.state, result.error)
+    }
+    await switchTo('gaming')
+    const pending = await ui.evaluate(async () => (await window.devshift.dashboard()).history.find(entry => entry.title === 'Gaming resource report'))
+    assert.equal(pending.status, 'pending')
+    assert.equal(await ui.evaluate(async id => {
+      try { await window.devshift.copyReport(id); return false } catch { return true }
+    }, pending.id), true)
+    const report = await until(() => ui.evaluate(async () => (await window.devshift.dashboard()).history
+      .find(entry => entry.title === 'Gaming resource report')), entry => entry && entry.status !== 'pending',
+      'Independent resource readings', 20_000)
+    assert.equal(await hasWindow(instance), false)
+    assert.equal(await ui.evaluate(() => window.reportPerformancePackets), 0)
+    assert.equal(report.status, 'succeeded')
+    assert.match(report.report, /Available RAM before: [\d.]+ (?:MB|GB)/)
+    assert.match(report.report, /Available RAM after: [\d.]+ (?:MB|GB)/)
+    assert.match(report.report, /Total CPU usage before: [\d.]+%/)
+    assert.match(report.report, /Total CPU usage after: [\d.]+%/)
+    assert.match(report.report, /Confirmed workload changes:\nNone/)
+    await click(ui, 'Activity')
+    await click(ui, 'Refresh')
+    await rendered(ui, report.message)
+    await rendered(ui, 'Copy report')
+    assert.equal(await ui.evaluate(async () => {
+      const { history } = await window.devshift.dashboard()
+      const other = history.find(entry => !entry.report)
+      for (const id of ['wrong-id', '00000000-0000-0000-0000-000000000000', other.id]) {
+        try { await window.devshift.copyReport(id); return false } catch {}
+      }
+      return true
+    }), true)
+    await switchTo('development')
+    await ui.evaluate(() => window.devshift.quit())
+    await until(() => exited(instance.child), Boolean, 'Normal hidden exit')
+    const reopened = new Store(join(profile, 'devshift.sqlite'))
+    try {
+      assert.equal(reopened.active(), null)
+      assert.equal(reopened.recent().find(entry => entry.id === report.id).report, report.report)
+    } finally { reopened.close() }
+  })
+
 test('System performance matches Windows and updates each second behind another window',
   { skip: process.platform !== 'win32', timeout: 75_000 }, async context => {
     const base = await mkdtemp(join(tmpdir(), 'devshift-performance-'))
@@ -543,13 +623,6 @@ test('hidden startup shows the recovery window for an interrupted switch',
       const instance = await launch(profile, testBinary, ['--hidden'])
       instances.push(instance)
       return instance
-    }
-
-    async function hasWindow(instance) {
-      const { processInfo } = await instance.browser.send('SystemInfo.getProcessInfo')
-      const pid = processInfo.find(entry => entry.type === 'browser')?.id ?? instance.child.pid
-      const { stdout } = await powershell(`(Get-Process -Id ${pid}).MainWindowHandle -ne 0`)
-      return stdout.trim() === 'True'
     }
 
     const normal = await openHidden()
@@ -679,6 +752,13 @@ test('Windows desktop switches a real cooperative server, leaves an unrelated pr
     assert.equal(await helper.process(first.pid), null)
     assert.equal(await http(peer), peer.pid)
     await click(ui, 'Done', 'dialog')
+    await click(ui, 'Activity')
+    await rendered(ui, 'Copy report')
+    const report = await ui.evaluate(async () => (await window.devshift.dashboard()).history
+      .find(entry => entry.title === 'Gaming resource report').report)
+    assert.match(report, /Stopped Node\.js \(Runtime\)/)
+    assert.ok(!report.includes(managed.folder) && !report.includes('Controlled Node server'))
+    await click(ui, 'Dashboard')
     await click(ui, 'Development')
     await click(ui, 'Confirm restoration', 'dialog')
     await captureSwitch(ui, 'development', 'dev-upper-fit')

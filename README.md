@@ -72,6 +72,8 @@ To build a portable copy, run `npm.cmd run package:windows`, then open `out\DevS
 1. Choose **Gaming**. The preview lists what DevShift will close, stop, pause, or throttle and how much memory each frees. Untick anything you want to keep, then confirm.
 2. When you're done playing, choose **Development**. DevShift reopens your editors, restarts your dev servers, and restores your power settings. **Activity** shows which actions succeeded, failed, or were skipped.
 
+About ten seconds after Gaming Mode finishes, **Activity** shows the measured change in available RAM and total CPU use, even if the window is hidden. Use **Copy report** to share the results, system specifications and confirmed workload changes. Reports contain app names and categories, without project names, file paths or command lines. System-wide readings also reflect anything else running on your PC.
+
 Optional setup:
 
 - To include Windows database services, approve them in **Workloads**.

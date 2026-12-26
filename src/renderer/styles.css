@@ -300,6 +300,8 @@ input[type="checkbox"] { accent-color: #b2a2ff; width: 14px; height: 14px; flex:
 .marker-failed { background: #f3a0b4; }
 .history-result { display: grid; justify-items: end; gap: 3px; text-align: right; }
 .history-result time { color: var(--muted); font-size: 10px; }
+.history-report { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 7px; }
+.history-report span { color: var(--muted); font-size: 11px; }
 .status { align-self: center; white-space: nowrap; padding: 3px 6px; border-radius: 4px; background: #2d3142; color: #dfe3f6; font-size: 10px; font-weight: 620; }
 .status-running { background: #34365b; color: #cbc9ff; }
 .status-succeeded { background: #263f3f; color: #a2e5d2; }

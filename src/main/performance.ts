@@ -6,7 +6,7 @@ function openMonitor(helper: string) {
   return spawn(helper, ['monitor'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
 }
 
-function readSample(line: string): PerformanceSample | null {
+export function readSample(line: string): PerformanceSample | null {
   try {
     const { sampledAt, cpu, usedMemory, totalMemory } = JSON.parse(line)
     const validCpu = cpu === null || (Number.isFinite(cpu) && cpu >= 0 && cpu <= 100)

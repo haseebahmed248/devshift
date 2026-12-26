@@ -93,6 +93,7 @@ internal static partial class Program
                 ["resume", var pid, var started] when ProcessArguments(pid, started, out var target)
                     => Control.Resume(target, started),
                 ["machine"] => Machine.Describe(),
+                ["measure"] => SystemPerformance.Measure(),
                 ["processor-times"] => Machine.ProcessorTimes(),
                 _ => throw new WindowsFault("invalid-request", "Windows helper rejected the request.")
             };

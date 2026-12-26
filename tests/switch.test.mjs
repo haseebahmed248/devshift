@@ -178,6 +178,155 @@ test('closes editors, stops dev servers, build servers, and LocalDB, then restor
   assert.equal(store.active(), null)
 })
 
+const reportEntry = store => store.recent().find(entry => entry.title === 'Gaming resource report')
+const reading = (available, cpu) => ({
+  availableMemory: available * MB, totalMemory: 16 * 1024 * MB, cpu,
+  windowsVersion: '10.0.26300', cpuModel: 'Test CPU',
+})
+
+test('measures a confirmed Gaming switch independently and persists a private resource report', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const privateEditor = 'C:\\Apps\\private-project.exe'
+  const privateVm = 'C:\\Apps\\qemu-system-private-project.exe'
+  const { store, host, world, engine } = setup(context, { leaveOpen: [100], extra: [...keptRunning(),
+    process(800, 10, 'idea64.exe', privateEditor, [privateEditor], 100, 17),
+    process(900, 10, 'qemu-system-private-project.exe', privateVm, [privateVm], 200, 18, { owned: true }),
+  ] })
+  let reads = 0
+  host.measureResources = async () => {
+    if (++reads === 1) {
+      assert.deepEqual(world.calls, [])
+      return reading(3000, 18)
+    }
+    assert.ok(world.calls.includes('pause:600'))
+    return reading(6500, 4)
+  }
+  const review = await engine.review('gaming')
+  assert.equal(reads, 0)
+  assert.equal(reportEntry(store), undefined)
+  await engine.execute(review.token, ['app:200'])
+  assert.equal(engine.state().busy, false)
+  assert.equal(reportEntry(store).status, 'pending')
+  context.mock.timers.tick(9999)
+  assert.equal(reads, 1)
+  context.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 2)
+  const entry = reportEntry(store)
+  assert.equal(entry.status, 'succeeded')
+  assert.match(entry.message, /Freed 3\.4 GB.*18\.0% to 4\.0%/)
+  for (const value of ['Windows version: 10.0.26300', 'Total RAM: 16.0 GB', 'CPU model: Test CPU',
+    'Stopped node.exe (Runtime)', 'Paused python.exe (Runtime)', 'Throttled emulator.exe (Emulator)',
+    'Closed Editor (Editor)', 'Throttled QEMU (Emulator)',
+    'Available RAM before: 2.9 GB', 'Available RAM after: 6.3 GB']) assert.ok(entry.report.includes(value), value)
+  for (const value of ['C:\\', 'shop', 'Api', 'npm run', 'manage.py', secret, 'Closed code.exe', 'Closed devenv.exe', 'private-project'])
+    assert.ok(!entry.report.includes(value), value)
+  await engine.execute((await engine.review('development')).token)
+  assert.equal(store.active(), null)
+  assert.equal(reportEntry(store).report, entry.report)
+})
+
+test('cancels an in-flight after reading when restoring and never resurrects the old cycle', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store, host, engine } = setup(context)
+  let resolveAfter
+  let reads = 0
+  host.measureResources = async () => ++reads === 1 ? reading(5000, 10) : new Promise(resolve => { resolveAfter = resolve })
+  await engine.execute((await engine.review('gaming')).token)
+  context.mock.timers.tick(10_000)
+  assert.equal(reads, 2)
+  const save = store.save.bind(store)
+  let rejected = false
+  context.mock.method(store, 'save', (cycle, active) => {
+    if (!rejected && cycle.history.some(entry => entry.title === 'Gaming resource report' && entry.status === 'skipped')) {
+      rejected = true
+      throw new Error('Temporary journal write failure')
+    }
+    return save(cycle, active)
+  })
+  await engine.execute((await engine.review('development')).token)
+  assert.equal(rejected, true)
+  const cancelled = reportEntry(store)
+  assert.equal(cancelled.status, 'skipped')
+  assert.match(cancelled.message, /cancelled/)
+  resolveAfter(reading(10000, 2))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.active(), null)
+  assert.deepEqual(reportEntry(store), cancelled)
+})
+
+test('retries a temporarily unavailable report save without measuring again', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store, host, engine } = setup(context)
+  let reads = 0
+  host.measureResources = async () => ++reads === 1 ? reading(5000, 10) : reading(6000, 5)
+  await engine.execute((await engine.review('gaming')).token)
+  context.mock.method(store, 'save', () => {
+    throw new Error('Temporary journal write failure')
+  }, { times: 1 })
+  context.mock.timers.tick(10_000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reportEntry(store).status, 'pending')
+  context.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 2)
+  assert.equal(reportEntry(store).status, 'succeeded')
+  assert.match(reportEntry(store).message, /Freed 1000 MB.*10\.0% to 5\.0%/)
+  assert.equal((await engine.execute((await engine.review('development')).token)).phase, 'DEVELOPMENT')
+  assert.equal(store.active(), null)
+})
+
+test('does not compare readings after the timer was delayed by sleep', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = Date.now()
+  context.mock.method(Date, 'now', () => now)
+  const { store, host, engine } = setup(context)
+  let reads = 0
+  host.measureResources = async () => { reads++; return reading(5000, 10) }
+  await engine.execute((await engine.review('gaming')).token)
+  now += 60_000
+  context.mock.timers.tick(10_000)
+  assert.equal(reads, 1)
+  assert.equal(reportEntry(store).status, 'skipped')
+  assert.match(reportEntry(store).report, /Available RAM after: Unavailable/)
+})
+
+test('recovers a pending resource report after an interrupted app exit', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store, host, engine } = setup(context)
+  host.measureResources = async () => reading(5000, 20)
+  await engine.execute((await engine.review('gaming')).token)
+  assert.equal(reportEntry(store).status, 'pending')
+  const restarted = new Engine(store, host)
+  assert.equal(restarted.state().phase, 'GAMING')
+  assert.equal(reportEntry(store).status, 'skipped')
+  assert.match(reportEntry(store).report, /Available RAM after: Unavailable/)
+  await restarted.execute((await restarted.review('development')).token)
+  assert.equal(store.active(), null)
+})
+
+test('keeps measurement failures separate from switch results and reports increases honestly', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store, host, engine } = setup(context)
+  let reads = 0
+  host.measureResources = async () => {
+    if (++reads === 1) return reading(5000, null)
+    return reading(4500, 30)
+  }
+  assert.equal((await engine.execute((await engine.review('gaming')).token)).phase, 'GAMING')
+  context.mock.timers.tick(10_000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(reportEntry(store).message, /Available RAM decreased by 500 MB.*CPU usage change unavailable/)
+  await engine.execute((await engine.review('development')).token)
+  host.measureResources = async () => { throw new Error('Unavailable') }
+  assert.equal((await engine.execute((await engine.review('gaming')).token)).phase, 'GAMING')
+  context.mock.timers.tick(10_000)
+  await new Promise(resolve => setImmediate(resolve))
+  const latest = store.active().history.find(entry => entry.title === 'Gaming resource report')
+  assert.equal(latest.status, 'skipped')
+  assert.match(latest.report, /Available RAM before: Unavailable/)
+})
+
 test('skips unticked actions, remembers them, and never reopens an editor that stayed open', async context => {
   const { store, world, engine } = setup(context, { leaveOpen: [100] })
   const review = await engine.review('gaming')

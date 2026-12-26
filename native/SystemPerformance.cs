@@ -72,22 +72,33 @@ internal sealed class SystemPerformance : IDisposable
             ? value.Value : null;
     }
 
+    private object Sample()
+    {
+        var cpu = ReadCpu();
+        var memory = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+        var valid = GlobalMemoryStatusEx(ref memory) && memory.TotalPhysical > 0 && memory.AvailablePhysical <= memory.TotalPhysical;
+        return new
+        {
+            sampledAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            cpu,
+            usedMemory = valid ? memory.TotalPhysical - memory.AvailablePhysical : (ulong?)null,
+            totalMemory = valid ? memory.TotalPhysical : (ulong?)null
+        };
+    }
+
+    internal static object Measure()
+    {
+        using var performance = new SystemPerformance();
+        performance.ReadCpu(); // Prime the rate counter before taking the reading.
+        Thread.Sleep(1000);
+        return performance.Sample();
+    }
+
     public static int Monitor(JsonSerializerOptions json)
     {
         using var performance = new SystemPerformance();
         while (Console.ReadLine() == string.Empty)
-        {
-            var cpu = performance.ReadCpu();
-            var memory = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
-            var valid = GlobalMemoryStatusEx(ref memory) && memory.TotalPhysical > 0 && memory.AvailablePhysical <= memory.TotalPhysical;
-            Console.WriteLine(JsonSerializer.Serialize(new
-            {
-                sampledAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                cpu,
-                usedMemory = valid ? memory.TotalPhysical - memory.AvailablePhysical : (ulong?)null,
-                totalMemory = valid ? memory.TotalPhysical : (ulong?)null
-            }, json));
-        }
+            Console.WriteLine(JsonSerializer.Serialize(performance.Sample(), json));
         return 0;
     }
 

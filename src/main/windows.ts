@@ -1,18 +1,19 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { cpus, homedir } from 'node:os'
+import { cpus, homedir, release, totalmem } from 'node:os'
 import { dirname, join, win32 } from 'node:path'
 import { pid as selfPid } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type {
   AppLaunch, ChangeResult, Device, DevServerLaunch, Host, Identity, NodeWorkload, PauseResult, PowerModes, RawProcess, Throttled,
-  ThrottleResult, WindowsScan,
+  ResourceReading, ThrottleResult, WindowsScan,
 } from '../core/model.js'
 import { sameIdentity, UserError } from '../core/model.js'
 import { workloadRows } from '../core/discovery.js'
 import type { Store } from '../core/store.js'
 import type { NodeRuntime, Secrets } from './node-runtime.js'
+import { readSample } from './performance.js'
 
 type Reply<T> = { ok: true; value: T } | { ok: false; message: string; code: string }
 
@@ -43,9 +44,9 @@ export function launchEnvironment() {
 export class Windows {
   constructor(private readonly helper: string) {}
 
-  private call<T>(args: string[]): Promise<T> {
+  private call<T>(args: string[], timeout = 32_000): Promise<T> {
     return new Promise((resolve, reject) => {
-      execFile(this.helper, args, { windowsHide: true, timeout: 32_000, maxBuffer: 8_000_000, env: launchEnvironment() }, (error, stdout) => {
+      execFile(this.helper, args, { windowsHide: true, timeout, maxBuffer: 8_000_000, env: launchEnvironment() }, (error, stdout) => {
         let reply: Reply<T> | null = null
         try { reply = JSON.parse(stdout.trim()) as Reply<T> } catch {}
         if (reply && 'ok' in reply && reply.ok === false) return reject(new HelperError(reply.message, reply.code))
@@ -56,6 +57,7 @@ export class Windows {
   }
 
   scan(includeInstalled = false) { return this.call<WindowsScan>([includeInstalled ? 'scan' : 'scan-live']) }
+  measure() { return this.call<unknown>(['measure'], 5000) }
   process(pid: number) { return this.call<RawProcess | null>(['process', String(pid)]) }
   service(name: string, fingerprint: string, action: 'start' | 'stop', pid: number) {
     return this.call<ChangeResult>(['service', action, name, fingerprint, String(pid)])
@@ -134,6 +136,17 @@ export class WindowsHost implements Host {
     return {
       scan, nodes, workloads: workloadRows(scan, nodes, this.store.approvals, process => percentages.get(process.pid) ?? null),
       scannedAt, selfPid,
+    }
+  }
+
+  async measureResources(): Promise<ResourceReading> {
+    const value = await this.windows.measure().catch(() => null)
+    const sample = readSample(JSON.stringify(value))
+    const availableMemory = sample?.totalMemory != null && sample.usedMemory != null
+      ? sample.totalMemory - sample.usedMemory : null
+    return {
+      cpu: sample?.cpu ?? null, availableMemory, totalMemory: sample?.totalMemory ?? (totalmem() || null),
+      windowsVersion: release(), cpuModel: cpus()[0]?.model ?? 'Unavailable',
     }
   }
 
